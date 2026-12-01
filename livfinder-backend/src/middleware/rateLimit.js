@@ -1,9 +1,32 @@
+import crypto from "node:crypto";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import env from "../config/env.js";
 import { AppError } from "../utils/errors.js";
 
 function handler(req, res, next) {
   next(AppError.tooManyRequests());
+}
+
+/** Sent only by the website's server-side API client, never by a browser. */
+export const SERVER_KEY_HEADER = "x-livfinder-server-key";
+const MIN_SERVER_SECRET_LENGTH = 32;
+
+function digest(value) {
+  return crypto.createHash("sha256").update(value, "utf8").digest();
+}
+
+/**
+ * Whether a request comes from the website's own server. Every page the website renders calls
+ * the API from the hosting provider's few egress IPs, so without this all visitors and crawlers
+ * share one IP's read budget and a busy minute answers 429 — which the page used to turn into a
+ * 500. Both sides are hashed first so the constant-time compare sees equal lengths and the
+ * secret's length is not leaked. No (or a too-short) configured secret exempts nobody.
+ */
+export function isTrustedServerRequest(req, secret = env.LIVFINDER_SERVER_API_SECRET) {
+  if (typeof secret !== "string" || secret.length < MIN_SERVER_SECRET_LENGTH) return false;
+  const supplied = req.headers?.[SERVER_KEY_HEADER];
+  if (typeof supplied !== "string" || !supplied) return false;
+  return crypto.timingSafeEqual(digest(supplied), digest(secret));
 }
 
 const shared = {
@@ -25,7 +48,7 @@ export const generalLimiter = rateLimit({
   ...shared,
   windowMs: env.RATE_LIMIT_WINDOW_MS,
   limit: env.RATE_LIMIT_MAX,
-  skip: (req) => env.isTest || req.path === "/v1/auth/session",
+  skip: (req) => env.isTest || req.path === "/v1/auth/session" || isTrustedServerRequest(req),
 });
 
 /**
@@ -37,6 +60,7 @@ export const sessionLimiter = rateLimit({
   ...shared,
   windowMs: env.RATE_LIMIT_WINDOW_MS,
   limit: env.SESSION_RATE_LIMIT_MAX,
+  skip: (req) => env.isTest || isTrustedServerRequest(req),
 });
 
 /**

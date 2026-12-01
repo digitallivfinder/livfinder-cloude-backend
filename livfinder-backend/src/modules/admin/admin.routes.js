@@ -7,12 +7,15 @@ import { requireAuth, requireAdmin, requirePermission, requireCategoryScope, req
 import { assertRootCategoryScope, scopedRootCategoryIds, scopeListingParam, scopeDevelopmentParam } from "./admin.shared.js";
 import { detailResponse, listResponse } from "../../utils/http.js";
 import { AppError } from "../../utils/errors.js";
-import { queryOne, queryValue } from "../../db/query.js";
+import { execute, queryOne, queryValue } from "../../db/query.js";
+import { CATEGORY_AVAILABILITY, SITE_MODES, readSiteStatus } from "../public/siteStatus.js";
+import { resolveCategory } from "../../utils/categories.js";
 import { revisionForReview } from "../listings/listingRevisions.service.js";
 import { projectRevisionForReview } from "../projects/projectRevisions.service.js";
 import { auditFromRequest } from "../system/audit.service.js";
 import * as dashboard from "./admin.dashboard.js";
 import { SEO_PERIODS, seoAnalytics } from "./admin.seo.js";
+import * as seoPages from "../seo/seoPages.service.js";
 import * as catalog from "./admin.catalog.js";
 import * as crm from "./admin.crm.js";
 import * as content from "./admin.content.js";
@@ -118,6 +121,71 @@ router.get(
   requirePermission("analytics.view"),
   validate({ query: z.object({ period: z.enum(Object.keys(SEO_PERIODS)).optional() }) }),
   asyncHandler(async (req, res) => res.json(detailResponse(await seoAnalytics({ period: req.query.period }))))
+);
+
+// SEO → Pages: hand-written title, description, H1, intro, FAQ and noindex for one public URL.
+const seoPageSchema = z.object({
+  path: z.string().trim().min(1).max(700),
+  title: z.string().trim().max(255).optional().nullable(),
+  description: z.string().trim().max(500).optional().nullable(),
+  h1: z.string().trim().max(255).optional().nullable(),
+  keywords: z.string().trim().max(500).optional().nullable(),
+  ogImage: z.string().trim().url().max(700).optional().nullable().or(z.literal("")),
+  introHtml: z.string().max(20_000).optional().nullable(),
+  faq: z
+    .array(z.object({ question: z.string().trim().max(300), answer: z.string().trim().max(2000) }))
+    .max(20)
+    .optional(),
+  noindex: z.boolean().optional(),
+  active: z.boolean().optional(),
+});
+
+router.get(
+  "/seo/pages",
+  requirePermission("seo.view"),
+  validate({ query: z.object({ search: z.string().trim().max(200).optional(), page: z.coerce.number().int().min(1).optional(), pageSize: z.coerce.number().int().min(1).max(100).optional() }) }),
+  asyncHandler(async (req, res) => res.json(await seoPages.listSeoPages(params(req))))
+);
+
+router.get(
+  "/seo/pages/:id",
+  requirePermission("seo.view"),
+  asyncHandler(async (req, res) => res.json(detailResponse(await seoPages.getSeoPage(Number(req.params.id) || 0))))
+);
+
+router.post(
+  "/seo/pages",
+  writeLimiter,
+  requirePermission("seo.edit"),
+  validate({ body: seoPageSchema }),
+  asyncHandler(async (req, res) => {
+    const page = await seoPages.createSeoPage({ payload: req.body, userId: req.auth.user.id });
+    await auditFromRequest(req, { action: "seo.page_created", subjectType: "seo_page", subjectLabel: page.path, changes: req.body });
+    return res.status(201).json(detailResponse(page));
+  })
+);
+
+router.patch(
+  "/seo/pages/:id",
+  writeLimiter,
+  requirePermission("seo.edit"),
+  validate({ body: seoPageSchema.partial() }),
+  asyncHandler(async (req, res) => {
+    const page = await seoPages.updateSeoPage({ id: Number(req.params.id) || 0, payload: req.body, userId: req.auth.user.id });
+    await auditFromRequest(req, { action: "seo.page_updated", subjectType: "seo_page", subjectLabel: page.path, changes: req.body });
+    return res.json(detailResponse(page));
+  })
+);
+
+router.delete(
+  "/seo/pages/:id",
+  writeLimiter,
+  requirePermission("seo.edit"),
+  asyncHandler(async (req, res) => {
+    const result = await seoPages.deleteSeoPage(Number(req.params.id) || 0);
+    await auditFromRequest(req, { action: "seo.page_deleted", subjectType: "seo_page", subjectLabel: req.params.id });
+    return res.json(detailResponse(result));
+  })
 );
 
 router.get(
@@ -1539,11 +1607,22 @@ router.get(
 router.patch(
   "/reviews/:id/moderation",
   writeLimiter,
-  requirePermission("reviews.moderate"),
+  requirePermission("reviews.moderate", "reviews.archive"),
   validate({ body: mutations.reviewModerationSchema }),
   asyncHandler(async (req, res) => {
     const result = await mutations.moderateReview({ identifier: req.params.id, ...req.body, userId: req.auth.user.id });
     await auditFromRequest(req, { action: `review.${req.body.decision}`, subjectType: "review", subjectLabel: req.params.id, changes: req.body });
+    return res.json(detailResponse(result));
+  })
+);
+
+router.delete(
+  "/reviews/:id",
+  writeLimiter,
+  requirePermission("reviews.delete"),
+  asyncHandler(async (req, res) => {
+    const result = await mutations.deleteReview({ identifier: req.params.id, userId: req.auth.user.id });
+    await auditFromRequest(req, { action: "review.deleted", subjectType: "review", subjectLabel: req.params.id });
     return res.json(detailResponse(result));
   })
 );
@@ -1580,6 +1659,44 @@ router.patch(
 /* -------------------------------------------------------------------------- */
 /* Settings                                                                    */
 /* -------------------------------------------------------------------------- */
+
+/**
+ * Launch controls (0089): the website's Coming soon mode and each category's availability.
+ * One endpoint for both, so the Categories and General Settings screens write the same thing.
+ */
+router.get(
+  "/launch",
+  requirePermission("settings.view", "taxonomy.view"),
+  asyncHandler(async (req, res) => res.json(detailResponse(await readSiteStatus())))
+);
+
+const launchSchema = z.object({
+  mode: z.enum(SITE_MODES).optional(),
+  categories: z.record(z.string().max(60), z.enum(CATEGORY_AVAILABILITY)).optional(),
+});
+
+router.patch(
+  "/launch",
+  writeLimiter,
+  requirePermission("settings.edit"),
+  validate({ body: launchSchema }),
+  asyncHandler(async (req, res) => {
+    const { mode, categories = {} } = req.body;
+    if (mode) {
+      await execute(
+        "UPDATE settings SET value = ?, updated_by = ? WHERE group_key = 'general' AND setting_key = 'site_mode'",
+        [mode, req.auth.user.id]
+      );
+    }
+    for (const [code, availability] of Object.entries(categories)) {
+      const definition = resolveCategory(code);
+      if (!definition) throw AppError.validation("Some information is invalid.", { categories: `Unknown category: ${code}.` });
+      await execute("UPDATE categories SET availability = ? WHERE id = ? AND parent_id IS NULL", [availability, definition.rootId]);
+    }
+    await auditFromRequest(req, { action: "settings.updated", subjectType: "settings", subjectLabel: "launch", changes: req.body });
+    return res.json(detailResponse(await readSiteStatus()));
+  })
+);
 
 /**
  * The admin General Settings screen owns a nested document; the flat

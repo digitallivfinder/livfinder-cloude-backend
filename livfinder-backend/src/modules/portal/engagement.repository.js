@@ -764,27 +764,33 @@ export async function offerCounts({ accountId, organizationId, agentId = null })
 /* Reviews                                                                     */
 /* -------------------------------------------------------------------------- */
 
-export async function listReviews({ organizationId, agentId, status = "all", page = 1, pageSize = 10 }) {
-  const conditions = ["r.deleted_at IS NULL", "r.status = 'published'"];
+export async function listReviews({ organizationId, agentId, status = "all", page = 1, pageSize = 10, canApprove = false }) {
+  // Whose reviews: a company sees its own and its agents'; an individual their own profile's.
+  let scopeSql;
   const params = [];
   if (organizationId) {
-    conditions.push("r.organization_id = ?");
+    scopeSql = "r.organization_id = ?";
     params.push(organizationId);
   } else if (agentId) {
-    conditions.push("(r.subject_type = 'agent' AND r.subject_id = ?)");
+    scopeSql = "(r.subject_type = 'agent' AND r.subject_id = ?)";
     params.push(agentId);
   } else {
-    return { data: [], total: 0, page: 1, pageSize, counts: { all: 0, "needs-response": 0, responded: 0 }, summary: emptyReviewSummary() };
+    return { data: [], total: 0, page: 1, pageSize, canApprove: false, counts: { all: 0, pending: 0, "needs-response": 0, responded: 0 }, summary: emptyReviewSummary() };
   }
-  if (status === "needs-response") conditions.push("NOT EXISTS (SELECT 1 FROM review_responses rr WHERE rr.review_id = r.id)");
-  if (status === "responded") conditions.push("EXISTS (SELECT 1 FROM review_responses rr WHERE rr.review_id = r.id)");
+  const base = `r.deleted_at IS NULL AND ${scopeSql}`;
+  // Reviews waiting for approval are the client admin's to see and decide (owner / manager).
+  const pendingTab = status === "pending" && canApprove;
+  const conditions = [base, pendingTab ? "r.status = 'pending'" : "r.status = 'published'"];
+  if (!pendingTab && status === "needs-response") conditions.push("NOT EXISTS (SELECT 1 FROM review_responses rr WHERE rr.review_id = r.id)");
+  if (!pendingTab && status === "responded") conditions.push("EXISTS (SELECT 1 FROM review_responses rr WHERE rr.review_id = r.id)");
 
   const where = `WHERE ${conditions.join(" AND ")}`;
+  const published = `WHERE ${base} AND r.status = 'published'`;
   const { page: safePage, pageSize: safeSize, offset } = paginate({ page, pageSize });
 
-  const [rows, total, summary, needsResponse] = await Promise.all([
+  const [rows, total, summary, needsResponse, pendingCount] = await Promise.all([
     query(
-      `SELECT r.id, r.public_id, r.author_name, r.rating, r.rating_communication, r.rating_knowledge,
+      `SELECT r.id, r.public_id, r.status, r.author_name, r.rating, r.rating_communication, r.rating_knowledge,
               r.rating_professionalism, r.rating_responsiveness, r.title, r.body,
               r.is_verified_transaction, r.helpful_count, r.published_at, r.created_at,
               rr.body AS response_body, rr.created_at AS response_created_at,
@@ -800,7 +806,7 @@ export async function listReviews({ organizationId, agentId, status = "all", pag
          LEFT JOIN bookings b ON b.id = r.booking_id
          LEFT JOIN listings l ON l.id = b.listing_id
          ${where}
-        ORDER BY r.published_at DESC LIMIT ${safeSize} OFFSET ${offset}`,
+        ORDER BY COALESCE(r.published_at, r.created_at) DESC LIMIT ${safeSize} OFFSET ${offset}`,
       params
     ),
     queryValue(`SELECT COUNT(*) FROM reviews r ${where}`, params),
@@ -810,19 +816,17 @@ export async function listReviews({ organizationId, agentId, status = "all", pag
               SUM(r.rating = 2) AS two, SUM(r.rating = 1) AS one,
               AVG(r.rating_communication) AS communication, AVG(r.rating_knowledge) AS knowledge,
               AVG(r.rating_professionalism) AS professionalism, AVG(r.rating_responsiveness) AS responsiveness
-         FROM reviews r ${where.replace(/ AND NOT EXISTS[\s\S]*$/, "").replace(/ AND EXISTS[\s\S]*$/, "")}`,
+         FROM reviews r ${published}`,
       params
     ),
-    queryValue(
-      `SELECT COUNT(*) FROM reviews r ${where.replace(/ AND NOT EXISTS[\s\S]*$/, "").replace(/ AND EXISTS[\s\S]*$/, "")}
-        AND NOT EXISTS (SELECT 1 FROM review_responses rr WHERE rr.review_id = r.id)`,
-      params
-    ),
+    queryValue(`SELECT COUNT(*) FROM reviews r ${published} AND NOT EXISTS (SELECT 1 FROM review_responses rr WHERE rr.review_id = r.id)`, params),
+    canApprove ? queryValue(`SELECT COUNT(*) FROM reviews r WHERE ${base} AND r.status = 'pending'`, params) : 0,
   ]);
 
   return {
     data: rows.map((row) => ({
       id: row.public_id,
+      status: row.status,
       conversationId: row.conversation_public_id ?? null,
       reviewer: { name: row.author_name },
       rating: num(row.rating),
@@ -847,8 +851,10 @@ export async function listReviews({ organizationId, agentId, status = "all", pag
     total: Number(total || 0),
     page: safePage,
     pageSize: safeSize,
+    canApprove,
     counts: {
       all: int(summary?.review_count) ?? 0,
+      pending: Number(pendingCount || 0),
       "needs-response": Number(needsResponse || 0),
       responded: (int(summary?.review_count) ?? 0) - Number(needsResponse || 0),
     },

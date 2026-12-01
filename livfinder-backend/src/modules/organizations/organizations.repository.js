@@ -302,7 +302,7 @@ export async function listPublicReviews({ agentId = null, organizationId = null,
         params: [organizationId, organizationId],
       };
   const where = `WHERE r.status = 'published' AND r.deleted_at IS NULL AND ${scope.sql}`;
-  const [rows, summary] = await Promise.all([
+  const [rows, summary, byRating] = await Promise.all([
     query(
       `SELECT r.public_id, r.author_name, r.rating, r.title, r.body, r.is_verified_transaction,
               r.published_at, r.created_at, rr.body AS response_body, rr.created_at AS response_at
@@ -314,10 +314,13 @@ export async function listPublicReviews({ agentId = null, organizationId = null,
       scope.params
     ),
     queryOne(`SELECT COUNT(*) AS total, AVG(r.rating) AS average FROM reviews r ${where}`, scope.params),
+    query(`SELECT r.rating, COUNT(*) AS total FROM reviews r ${where} GROUP BY r.rating`, scope.params),
   ]);
   return {
     total: Number(summary?.total || 0),
     average: summary?.average === null || summary?.average === undefined ? null : Math.round(Number(summary.average) * 10) / 10,
+    // How many reviews gave each star rating, 5 down to 1 — the bars beside the average.
+    breakdown: [5, 4, 3, 2, 1].map((stars) => ({ stars, count: Number(byRating.find((row) => Number(row.rating) === stars)?.total || 0) })),
     items: rows.map((row) => ({
       id: row.public_id,
       // A first name and initial, as the portal shows reviewers; never an email.

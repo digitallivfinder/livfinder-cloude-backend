@@ -271,6 +271,19 @@ describe("editorial and seo", () => {
     expect(urls).toContain("/companies");
     expect(urls).not.toContain("/agencies");
   });
+
+  it("lists the trust pages among the static pages", async () => {
+    const urls = (await api.get("/v1/public/sitemap", { kind: "static" })).body.data.map((entry) => entry.url);
+    for (const path of ["/about", "/privacy", "/terms", "/cookies", "/listing-policy"]) expect(urls).toContain(path);
+  });
+
+  it("summarises Developments location pages from the published developments", async () => {
+    const response = await api.get("/v1/public/hub-summary", { category: "projects", path: "/projects" });
+    expect(response.status).toBe(200);
+    const total = await queryOne("SELECT COUNT(*) AS total FROM project_search");
+    expect(response.body.data).toMatchObject({ path: "/projects", total: Number(total.total), rentCount: 0 });
+    expect(Array.isArray(response.body.data.children)).toBe(true);
+  });
 });
 
 describe("error contract", () => {

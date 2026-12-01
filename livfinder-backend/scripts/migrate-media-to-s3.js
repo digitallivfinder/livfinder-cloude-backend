@@ -319,6 +319,18 @@ async function applyColumn(plan) {
   let updated = 0;
   for (let index = 0; index < plan.changes.length; index += BATCH) {
     const batch = plan.changes.slice(index, index + BATCH);
+    if (plan.pk.length === 1) {
+      // One statement per batch: a large catalogue has hundreds of thousands of image URLs.
+      const key = quote(plan.pk[0]);
+      const result = await query(
+        `UPDATE ${quote(plan.table)}
+            SET ${quote(plan.column)} = CASE ${key} ${batch.map(() => `WHEN ? THEN ${setter}`).join(" ")} END
+          WHERE ${key} IN (${batch.map(() => "?").join(", ")})`,
+        [...batch.flatMap((change) => [change.pk[0], change.after]), ...batch.map((change) => change.pk[0])]
+      );
+      updated += result.affectedRows;
+      continue;
+    }
     await withTransaction(async (connection) => {
       for (const change of batch) {
         const result = await query(
@@ -340,18 +352,32 @@ async function scanLeftovers(schema, legacyBases) {
     ...legacyBases.map((base) => `%${base.replace(/[\\%_]/g, "\\$&")}/%`)];
   const textTypes = new Set(["char", "varchar", "tinytext", "text", "mediumtext", "longtext", "json"]);
   const found = [];
+  const unreadable = [];
   for (const [tableName, table] of schema) {
     if (table.type !== "BASE TABLE") continue;
-    for (const [columnName, column] of table.columns) {
-      if (!textTypes.has(column.type) || targeted.has(`${tableName}.${columnName}`)) continue;
-      const expression = column.type === "json" ? `CAST(${quote(columnName)} AS CHAR)` : quote(columnName);
-      const [row] = await query(
-        `SELECT COUNT(*) AS n FROM ${quote(tableName)} WHERE ${patterns.map(() => `${expression} LIKE ?`).join(" OR ")}`,
-        patterns
-      );
-      if (Number(row.n)) found.push({ column: `${tableName}.${columnName}`, rows: Number(row.n) });
+    const columns = [...table.columns]
+      .filter(([columnName, column]) => textTypes.has(column.type) && !targeted.has(`${tableName}.${columnName}`))
+      .map(([columnName, column]) => ({
+        name: columnName,
+        expression: column.type === "json" ? `CAST(${quote(columnName)} AS CHAR)` : quote(columnName),
+      }));
+    if (!columns.length) continue;
+    // One pass over the table, one counter per column: a table scan per column is far too slow on a
+    // large database.
+    const matches = (expression) => `(${patterns.map(() => `${expression} LIKE ?`).join(" OR ")})`;
+    const sql = `SELECT ${columns.map((column, index) => `COALESCE(SUM(${matches(column.expression)}), 0) AS c${index}`).join(", ")}
+                   FROM ${quote(tableName)}`;
+    try {
+      const [row] = await query(sql, columns.flatMap(() => patterns));
+      columns.forEach((column, index) => {
+        if (Number(row[`c${index}`])) found.push({ column: `${tableName}.${column.name}`, rows: Number(row[`c${index}`]) });
+      });
+    } catch (error) {
+      // Reporting only: a table this user cannot read must not stop the migration.
+      unreadable.push(`${tableName} (${error.cause?.code || error.code || error.message})`);
     }
   }
+  if (unreadable.length) found.push({ column: `not scanned: ${unreadable.join(", ")}`, rows: 0 });
   return found;
 }
 
@@ -482,7 +508,9 @@ if (isMain) {
     .then(() => process.exit(0))
     .catch(async (error) => {
       logger.error({ err: error }, "media migration failed");
-      console.error(`\nFAILED: ${error.message}`);
+      // query() hides the MySQL error behind a generic message; an operator needs the real one.
+      const cause = error.cause ? ` (${error.cause.code || ""}: ${error.cause.sqlMessage || error.cause.message})` : "";
+      console.error(`\nFAILED: ${error.message}${cause}`);
       await closePool();
       process.exit(1);
     });

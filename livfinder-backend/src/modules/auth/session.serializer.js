@@ -5,6 +5,7 @@ import { frontendCategoryId } from "../../utils/categories.js";
 import { isoDate } from "../../serializers/primitives.js";
 import { sellerProfileRequired } from "../accounts/sellerApplication.service.js";
 import { accountPackage } from "../accounts/entitlement.js";
+import { readSiteStatus } from "../public/siteStatus.js";
 
 /**
  * The session payload the frontend auth guards already read.
@@ -26,19 +27,25 @@ const ACCOUNT_TYPE_MAP = {
  * `accounts.id`. The frontend vocabulary is active/requested/rejected.
  */
 async function readAccountCategories(accountId) {
-  const rows = await query(
-    `SELECT aca.id, aca.status, aca.requested_at, aca.reviewed_at, aca.reviewed_by_user_id,
-            aca.notes, aca.created_at, aca.updated_at,
-            COALESCE(c.root_category_id, c.id) AS root_category_id
-       FROM account_category_access aca
-       JOIN categories c ON c.id = aca.category_id
-      WHERE aca.account_id = ?`,
-    [accountId]
-  );
+  const [rows, siteStatus] = await Promise.all([
+    query(
+      `SELECT aca.id, aca.status, aca.requested_at, aca.reviewed_at, aca.reviewed_by_user_id,
+              aca.notes, aca.created_at, aca.updated_at,
+              COALESCE(c.root_category_id, c.id) AS root_category_id
+         FROM account_category_access aca
+         JOIN categories c ON c.id = aca.category_id
+        WHERE aca.account_id = ?`,
+      [accountId]
+    ),
+    readSiteStatus(),
+  ]);
+  const availability = new Map(siteStatus.categories.map((entry) => [entry.frontendId, entry.availability]));
   return rows
     .map((row) => ({
       id: `ac_${row.id}`,
       categoryId: frontendCategoryId(row.root_category_id),
+      // An Off category (0089) is dropped below, so the client portal never shows it.
+      availability: availability.get(frontendCategoryId(row.root_category_id)) || "live",
       status: row.status === "approved" ? "active" : row.status === "revoked" ? "rejected" : row.status,
       requestedAt: isoDate(row.requested_at),
       approvedAt: row.status === "approved" ? isoDate(row.reviewed_at) : null,
@@ -48,7 +55,7 @@ async function readAccountCategories(accountId) {
       createdAt: isoDate(row.created_at),
       updatedAt: isoDate(row.updated_at),
     }))
-    .filter((entry) => entry.categoryId);
+    .filter((entry) => entry.categoryId && entry.availability !== "off");
 }
 
 function accountState(row) {

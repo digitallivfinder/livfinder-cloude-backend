@@ -5,7 +5,8 @@ const POST_COLUMNS = `
   p.id, p.public_id, p.author_id, p.primary_term_id, p.post_type, p.title, p.slug, p.excerpt,
   p.cover_image_url, p.cover_image_alt, p.reading_time_minutes, p.status, p.visibility,
   p.published_at, p.is_featured, p.is_pinned, p.view_count, p.share_count,
-  p.seo_title, p.seo_description, p.canonical_url, p.is_indexable, p.updated_at, p.body_format`;
+  p.seo_title, p.seo_description, p.seo_keywords, p.canonical_url, p.og_image_url, p.faq,
+  p.is_indexable, p.updated_at, p.body_format`;
 
 /** Publication is a WHERE clause, not a caller decision. */
 const PUBLIC_WHERE = `
@@ -21,8 +22,10 @@ async function decorate(rows, { includeBody = false } = {}) {
   const placeholders = ids.map(() => "?").join(", ");
   const [terms, authors] = await Promise.all([
     query(
-      `SELECT pt.post_id, t.id, t.slug, t.name, t.taxonomy, t.description, t.cover_image_url, t.post_count, t.is_featured
+      `SELECT pt.post_id, t.id, t.slug, t.name, t.taxonomy, t.description, t.cover_image_url, t.post_count, t.is_featured,
+              loc.path AS location_path
          FROM post_terms pt JOIN editorial_terms t ON t.id = pt.term_id
+         LEFT JOIN locations loc ON loc.id = t.location_id
         WHERE pt.post_id IN (${placeholders})`,
       ids
     ),
@@ -148,8 +151,10 @@ export async function recentArticles({ excludeId = null, limit = 4 } = {}) {
 
 export async function listTerms(taxonomy) {
   const rows = await query(
-    `SELECT id, slug, name, taxonomy, description, cover_image_url, post_count, is_featured
-       FROM editorial_terms WHERE taxonomy = ? ORDER BY sort_order ASC, name ASC`,
+    `SELECT t.id, t.slug, t.name, t.taxonomy, t.description, t.cover_image_url, t.post_count, t.is_featured,
+            loc.path AS location_path
+       FROM editorial_terms t LEFT JOIN locations loc ON loc.id = t.location_id
+      WHERE t.taxonomy = ? ORDER BY t.sort_order ASC, t.name ASC`,
     [taxonomy]
   );
   return rows.map(serializeTerm);
@@ -157,8 +162,10 @@ export async function listTerms(taxonomy) {
 
 export async function getTerm(taxonomy, slug) {
   const row = await queryOne(
-    `SELECT id, slug, name, taxonomy, description, cover_image_url, post_count, is_featured
-       FROM editorial_terms WHERE taxonomy = ? AND slug = ? LIMIT 1`,
+    `SELECT t.id, t.slug, t.name, t.taxonomy, t.description, t.cover_image_url, t.post_count, t.is_featured,
+            loc.path AS location_path
+       FROM editorial_terms t LEFT JOIN locations loc ON loc.id = t.location_id
+      WHERE t.taxonomy = ? AND t.slug = ? LIMIT 1`,
     [taxonomy, slug]
   );
   return serializeTerm(row);

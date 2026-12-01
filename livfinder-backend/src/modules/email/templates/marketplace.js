@@ -313,6 +313,23 @@ export default {
     sample: { rating: 5, body: "Very professional and quick to arrange viewings.", author: "Ahmed K." },
   },
 
+  "reviews.pending": {
+    category: "reviews",
+    label: "Review waiting for approval",
+    render: (d) => ({
+      subject: `A ${d.rating}-star review is waiting for your approval`,
+      preheader: truncate(d.body, 90),
+      heading: "A new review is waiting for your approval",
+      blocks: [
+        { type: "p", text: `${"★".repeat(Math.max(0, Math.min(5, d.rating)))}${"☆".repeat(Math.max(0, 5 - d.rating))}${d.about ? ` · about ${d.about}` : ""}` },
+        d.body ? { type: "quote", text: d.body, by: d.author } : null,
+        { type: "p", text: "It appears on your public profile once you approve it." },
+        { type: "button", label: "Review and approve", url: siteUrl("/portal/reviews?status=pending") },
+      ],
+    }),
+    sample: { rating: 5, body: "Very professional and quick to arrange viewings.", author: "Ahmed K.", about: "Sara Ali" },
+  },
+
   "alerts.saved_search": {
     category: "alerts",
     label: "Saved search matches",

@@ -59,7 +59,8 @@ export function authorizeUrl({ redirectUri, state }) {
   url.searchParams.set("scope", `openid email ${CALENDAR_SCOPE}`);
   // A refresh token is only issued with offline access, and reliably only on a consent prompt.
   url.searchParams.set("access_type", "offline");
-  url.searchParams.set("prompt", "consent");
+  // select_account: the calendar to connect may not be the browser's default Google account.
+  url.searchParams.set("prompt", "consent select_account");
   url.searchParams.set("state", state);
   return url.toString();
 }

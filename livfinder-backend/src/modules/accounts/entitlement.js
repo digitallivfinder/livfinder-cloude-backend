@@ -1,6 +1,7 @@
 import logger from "../../config/logger.js";
 import { execute, query, queryOne } from "../../db/query.js";
 import { AppError } from "../../utils/errors.js";
+import { availabilityReady, liveRootCondition } from "../public/siteStatus.js";
 
 /**
  * Whether a seller's package is working (owner, 2026-11-24; migration 0084).
@@ -209,18 +210,29 @@ export async function refreshPackageHold(accountId) {
 }
 
 /**
- * Search conditions that leave out held sellers. Each returns "" until 0084 exists, so search
+ * Search conditions that leave out held sellers and categories that are not live. Each part is
+ * left out until its migration (0084, 0089) exists, so search
  * works the same on a database that has not been migrated yet.
  */
 export async function heldListingsCondition(alias = "ls") {
-  if (!(await holdsReady())) return "";
-  return `${alias}.listing_id NOT IN (SELECT hl.id FROM listings hl JOIN seller_package_holds hh ON hh.account_id = hl.account_id)`;
+  // A category that is not live (Coming soon or Off, 0089) keeps its listings out of the same places.
+  const parts = [await liveRootCondition(`${alias}.root_category_id`)];
+  if (await holdsReady()) {
+    parts.push(`${alias}.listing_id NOT IN (SELECT hl.id FROM listings hl JOIN seller_package_holds hh ON hh.account_id = hl.account_id)`);
+  }
+  return parts.filter(Boolean).join(" AND ");
 }
 
 export async function heldProjectsCondition(alias = "ps") {
-  if (!(await holdsReady())) return "";
-  return `${alias}.project_id NOT IN (SELECT hp.id FROM projects hp JOIN organizations ho ON ho.id = hp.organization_id
-                                       JOIN seller_package_holds hh ON hh.account_id = ho.account_id)`;
+  const parts = [];
+  if (await availabilityReady()) {
+    parts.push("EXISTS (SELECT 1 FROM categories pc WHERE pc.code = 'real-estate-developments' AND pc.parent_id IS NULL AND pc.availability = 'live')");
+  }
+  if (await holdsReady()) {
+    parts.push(`${alias}.project_id NOT IN (SELECT hp.id FROM projects hp JOIN organizations ho ON ho.id = hp.organization_id
+                                       JOIN seller_package_holds hh ON hh.account_id = ho.account_id)`);
+  }
+  return parts.join(" AND ");
 }
 
 /** For the automations: `<column> NOT IN (held accounts)`, or "1 = 1" before 0084. */

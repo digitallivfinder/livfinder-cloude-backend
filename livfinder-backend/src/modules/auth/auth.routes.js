@@ -390,6 +390,8 @@ router.get(
     url.searchParams.set("scope", configured.scope);
     url.searchParams.set("state", state);
     url.searchParams.set("nonce", nonce);
+    // Otherwise Google silently reuses whichever account the browser is signed in to.
+    if (req.params.provider === "google") url.searchParams.set("prompt", "select_account");
     return res.redirect(url.toString());
   })
 );
@@ -408,9 +410,8 @@ router.get(
     if (req.query.error) return res.redirect(`${env.FRONTEND_URL}/${startPage}?oauth=cancelled`);
     const cookie = req.cookies?.[OAUTH_STATE_COOKIE];
     const [expectedState] = String(cookie || "").split(".");
-    if (!expectedState || expectedState !== req.query.state) {
-      throw AppError.badRequest("That sign-in attempt could not be verified. Try again.");
-    }
+    // An expired, replayed or forged attempt goes back to the page it started from, not to raw JSON.
+    if (!expectedState || expectedState !== req.query.state) return res.redirect(`${env.FRONTEND_URL}/${startPage}?oauth=failed`);
     res.clearCookie(OAUTH_STATE_COOKIE, { path: "/" });
     const returnPath = safeReturnPath(req.cookies?.[OAUTH_RETURN_COOKIE]);
     res.clearCookie(OAUTH_RETURN_COOKIE, { path: "/" });
@@ -429,13 +430,13 @@ router.get(
         client_secret: configured.clientSecret,
       }),
     });
-    if (!tokenResponse.ok) throw AppError.badRequest("Sign-in with that provider failed.");
+    if (!tokenResponse.ok) return res.redirect(`${env.FRONTEND_URL}/${startPage}?oauth=failed`);
     const tokens = await tokenResponse.json();
 
     const profileResponse = await safeFetch(configured.userInfoUrl, {
       headers: { Authorization: `Bearer ${tokens.access_token}`, Accept: "application/json" },
     });
-    if (!profileResponse.ok) throw AppError.badRequest("Sign-in with that provider failed.");
+    if (!profileResponse.ok) return res.redirect(`${env.FRONTEND_URL}/${startPage}?oauth=failed`);
     const profile = await profileResponse.json();
 
     let session;

@@ -146,6 +146,10 @@ is_post_seed_migration() {
     # 0086 withdraws the seeded rentals and charters outside real estate (only real estate rents).
     0086_rent_real_estate_only.sql)
       return 0 ;;
+    # 0088 redefines sp_refresh_entity_counters with 0059's accounts.storage_used, so it runs
+    # after 0059, which is post-seed too.
+    0088_company_reviews.sql)
+      return 0 ;;
     # 0084 adds its payments switch beside the seeded payment settings.
     0084_package_access.sql)
       return 0 ;;

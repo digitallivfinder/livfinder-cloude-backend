@@ -6,6 +6,7 @@ import { isPropertySegment } from "../search/propertySegments.js";
 import { CAR_CONDITION_OPTIONS, MARKET_OPTIONS, WATCH_CASE_MATERIAL_OPTIONS, WATCH_CONDITION_OPTIONS, WATCH_FULL_SET_OPTIONS, YACHT_TYPE_OPTIONS, aircraftSizeOptions, hasListedBy, sellerTypeOptions, watchGenderOptions } from "../search/marketAndSeller.js";
 import { resolveLocation, searchLocations, toEntity } from "../locations/locations.repository.js";
 import { heldListingsCondition } from "../accounts/entitlement.js";
+import { availabilityReady } from "./siteStatus.js";
 
 /** "AND <listing not held>" for the counts below, so a filter never counts what search hides (0084). */
 async function heldAnd(alias = "listing_search") {
@@ -608,12 +609,14 @@ export async function resolveAssetHierarchy(category, segments = []) {
 }
 
 export async function categoryCounts() {
+  // An Off category (0089) is not shown at all; a Coming soon one is, with no listings.
+  const notOff = (await availabilityReady()) ? "AND c.availability <> 'off'" : "";
   const rows = await query(
     `SELECT c.id, c.code, c.slug, c.name, c.name_plural, c.hero_image_url,
             COUNT(ls.listing_id) AS listing_count
        FROM categories c
        LEFT JOIN listing_search ls ON ls.root_category_id = c.id ${await heldAnd("ls")}
-      WHERE c.parent_id IS NULL AND c.status = 'active'
+      WHERE c.parent_id IS NULL AND c.status = 'active' ${notOff}
       GROUP BY c.id
       ORDER BY c.sort_order ASC, c.id ASC`,
     []

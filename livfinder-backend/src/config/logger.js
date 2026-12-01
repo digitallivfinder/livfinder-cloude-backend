@@ -7,6 +7,7 @@ const REDACT_PATHS = [
   "req.headers.authorization",
   "req.headers.cookie",
   "req.headers['x-csrf-token']",
+  "req.headers['x-livfinder-server-key']",
   "res.headers['set-cookie']",
   "password",
   "*.password",

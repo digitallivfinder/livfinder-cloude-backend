@@ -1,4 +1,5 @@
 import { amenityLookupSlug } from "../search/realEstateCatalogue.js";
+import { refreshCountersForReview } from "../reviews/reviews.service.js";
 import { z } from "zod";
 import env from "../../config/env.js";
 import logger from "../../config/logger.js";
@@ -807,22 +808,40 @@ export async function updateAdminLead({ identifier, payload, userId }) {
 /* Reviews and reports                                                         */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * Livfinder's say over a review (owner, 2026-11-26): hide it from the public page, show it again, or
+ * delete it. Approving or rejecting a new review is the reviewed company's decision, in its portal.
+ * "archive" / "restore" are the older names for hide / unhide.
+ */
 export const reviewModerationSchema = z.object({
-  decision: z.enum(["publish", "reject", "archive", "restore"]),
+  decision: z.enum(["hide", "unhide", "archive", "restore"]),
   note: z.string().trim().max(1000).optional(),
 });
 
 export async function moderateReview({ identifier, decision, note, userId }) {
-  const review = await queryOne("SELECT id, public_id, status FROM reviews WHERE public_id = ? AND deleted_at IS NULL", [identifier]);
+  const review = await queryOne("SELECT id, public_id, status, published_at FROM reviews WHERE public_id = ? AND deleted_at IS NULL", [identifier]);
   if (!review) throw AppError.notFound("That review was not found.");
-  const status = decision === "publish" ? "published" : decision === "reject" ? "rejected" : decision === "archive" ? "archived" : "pending";
+  const hide = decision === "hide" || decision === "archive";
+  // `reviews.status` is enum('pending','published','rejected','hidden','flagged'): hidden is "archived"
+  // on the admin screen. Unhiding puts back what the company had decided: published if it ever was,
+  // otherwise waiting for the company again.
+  const status = hide ? "hidden" : review.published_at ? "published" : "pending";
+  if (!hide && review.status !== "hidden") throw new AppError("Only a hidden review can be shown again.", { status: 409, code: "REVIEW_NOT_HIDDEN" });
   await execute(
-    `UPDATE reviews SET status = ?, moderation_note = ?, moderated_by_user_id = ?, moderated_at = NOW(3),
-            published_at = IF(? = 'published', COALESCE(published_at, NOW(3)), published_at)
-      WHERE id = ?`,
-    [status, note || null, userId, status, review.id]
+    "UPDATE reviews SET status = ?, moderation_note = ?, moderated_by_user_id = ?, moderated_at = NOW(3) WHERE id = ?",
+    [status, note || null, userId, review.id]
   );
-  return { id: review.public_id, status };
+  await refreshCountersForReview(review.id);
+  return { id: review.public_id, status: status === "hidden" ? "archived" : status };
+}
+
+/** Deletes a review for good from every page (kept in the database as deleted, for the audit trail). */
+export async function deleteReview({ identifier, userId }) {
+  const review = await queryOne("SELECT id, public_id FROM reviews WHERE public_id = ? AND deleted_at IS NULL", [identifier]);
+  if (!review) throw AppError.notFound("That review was not found.");
+  await execute("UPDATE reviews SET deleted_at = NOW(3), moderated_by_user_id = ?, moderated_at = NOW(3) WHERE id = ?", [userId, review.id]);
+  await refreshCountersForReview(review.id);
+  return { id: review.public_id, deleted: true };
 }
 
 /** The stored `reports.resolution` vocabulary, published to the admin UI. */
@@ -946,7 +965,19 @@ export const articleSchema = z.object({
   destinations: z.array(z.string().max(180)).max(10).optional(),
   seoTitle: z.string().trim().max(255).optional().or(z.literal("")),
   seoDescription: z.string().trim().max(500).optional().or(z.literal("")),
+  seoKeywords: z.string().trim().max(500).optional().or(z.literal("")),
+  // An absolute URL (a story first published elsewhere) or empty for the article's own URL.
+  canonicalUrl: z.string().trim().url().max(700).optional().or(z.literal("")),
+  ogImageUrl: z.string().trim().url().max(700).optional().or(z.literal("")),
+  indexable: z.boolean().optional(),
+  faq: z
+    .array(z.object({ question: z.string().trim().min(3).max(300), answer: z.string().trim().min(1).max(2000) }))
+    .max(20)
+    .optional(),
 });
+
+/** FAQ rows with both halves filled, or null when there are none. */
+const faqJson = (faq) => (faq?.length ? JSON.stringify(faq) : null);
 
 async function uniquePostSlug(base, excludeId, connection) {
   const root = slugify(base) || "article";
@@ -1017,9 +1048,9 @@ export async function createArticle({ payload, userId }) {
       `INSERT INTO posts
          (public_id, author_id, post_type, title, slug, excerpt, body, body_format,
           cover_image_url, cover_image_alt, reading_time_minutes, status, visibility,
-          published_at, scheduled_for, is_featured, seo_title, seo_description,
-          canonical_url, is_indexable, created_by_user_id, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'html', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, NOW(3))`,
+          published_at, scheduled_for, is_featured, seo_title, seo_description, seo_keywords,
+          canonical_url, og_image_url, is_indexable, faq, created_by_user_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'html', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(3))`,
       [
         publicId,
         author?.id ?? null,
@@ -1038,7 +1069,12 @@ export async function createArticle({ payload, userId }) {
         payload.isFeatured ? 1 : 0,
         payload.seoTitle || null,
         payload.seoDescription || null,
-        `/blogs/${slug}`,
+        payload.seoKeywords || null,
+        // Empty = the article's own URL; only a story first published elsewhere sets one.
+        payload.canonicalUrl || null,
+        payload.ogImageUrl || null,
+        payload.indexable === false ? 0 : 1,
+        faqJson(payload.faq),
         userId,
       ],
       connection
@@ -1084,6 +1120,11 @@ export async function updateArticle({ identifier, payload, userId }) {
     if (payload.scheduledFor !== undefined) set("scheduled_for", payload.scheduledFor ? new Date(payload.scheduledFor) : null);
     if (payload.seoTitle !== undefined) set("seo_title", payload.seoTitle || null);
     if (payload.seoDescription !== undefined) set("seo_description", payload.seoDescription || null);
+    if (payload.seoKeywords !== undefined) set("seo_keywords", payload.seoKeywords || null);
+    if (payload.canonicalUrl !== undefined) set("canonical_url", payload.canonicalUrl || null);
+    if (payload.ogImageUrl !== undefined) set("og_image_url", payload.ogImageUrl || null);
+    if (payload.indexable !== undefined) set("is_indexable", payload.indexable ? 1 : 0);
+    if (payload.faq !== undefined) set("faq", faqJson(payload.faq));
     if (payload.coverImageAssetId !== undefined) {
       const cover = payload.coverImageAssetId
         ? await queryOne("SELECT url FROM media_assets WHERE public_id = ? AND deleted_at IS NULL", [payload.coverImageAssetId], connection)

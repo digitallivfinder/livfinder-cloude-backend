@@ -12,6 +12,7 @@ import { ownAgentClause } from "../../utils/tenantScope.js";
 import { listResponse, detailResponse } from "../../utils/http.js";
 import { auditFromRequest } from "../system/audit.service.js";
 import { requireAccountId, requireOrganizationId, assertListingAccess, restrictedAgentId } from "./authorization.js";
+import { refreshCountersForReview } from "../reviews/reviews.service.js";
 import * as portalRepo from "./portal.repository.js";
 import * as engagement from "./engagement.repository.js";
 import * as listingsService from "../listings/listings.service.js";
@@ -687,18 +688,62 @@ router.patch(
   })
 );
 
+/** Client admins (owner / manager) approve reviews; agents and other roles only read them. */
+const canApproveReviews = (req) => ["owner", "manager"].includes(req.auth?.activeMembership?.role);
+
+/** A review this account may act on: its company's (and its agents'), or an individual's own profile. */
+async function scopedReview(req, publicId) {
+  const { organizationId, agentId } = scope(req);
+  if (organizationId) {
+    return queryOne(
+      "SELECT id, public_id, status, subject_type, subject_id, organization_id FROM reviews WHERE public_id = ? AND organization_id = ? AND deleted_at IS NULL",
+      [publicId, organizationId]
+    );
+  }
+  if (agentId) {
+    return queryOne(
+      "SELECT id, public_id, status, subject_type, subject_id, organization_id FROM reviews WHERE public_id = ? AND subject_type = 'agent' AND subject_id = ? AND deleted_at IS NULL",
+      [publicId, agentId]
+    );
+  }
+  return null;
+}
+
 router.get(
   "/reviews",
   validate({ query: listQuery }),
   asyncHandler(async (req, res) => {
     const params = q(req);
     const { organizationId, agentId } = scope(req);
-    const result = await engagement.listReviews({ organizationId, agentId, ...params });
+    const result = await engagement.listReviews({ organizationId, agentId, ...params, canApprove: canApproveReviews(req) });
     return res.json({
       ...listResponse(result.data, { page: result.page, pageSize: result.pageSize, total: result.total }),
       counts: result.counts,
       summary: result.summary,
+      canApprove: result.canApprove,
     });
+  })
+);
+
+router.post(
+  "/reviews/:id/decision",
+  writeLimiter,
+  validate({ body: z.object({ decision: z.enum(["approve", "reject"]), note: z.string().trim().max(500).optional() }) }),
+  asyncHandler(async (req, res) => {
+    if (!canApproveReviews(req)) throw AppError.forbidden("Only your account's owner or a manager can approve reviews.");
+    const review = await scopedReview(req, req.params.id);
+    if (!review) throw AppError.notFound("That review was not found.");
+    if (review.status !== "pending") throw new AppError("This review has already been decided.", { status: 409, code: "REVIEW_DECIDED" });
+    const status = req.body.decision === "approve" ? "published" : "rejected";
+    await execute(
+      `UPDATE reviews SET status = ?, moderation_note = ?, moderated_by_user_id = ?, moderated_at = NOW(3),
+              published_at = IF(? = 'published', COALESCE(published_at, NOW(3)), published_at)
+        WHERE id = ?`,
+      [status, req.body.note || null, req.auth.user.id, status, review.id]
+    );
+    await refreshCountersForReview(review.id);
+    await auditFromRequest(req, { action: `review.${req.body.decision}d_by_client`, subjectType: "review", subjectId: review.id, changes: req.body });
+    return res.json(detailResponse({ id: review.public_id, status }));
   })
 );
 
@@ -707,20 +752,9 @@ router.post(
   writeLimiter,
   validate({ body: z.object({ body: z.string().trim().min(1, "Write a response.").max(4000) }) }),
   asyncHandler(async (req, res) => {
-    const { organizationId, agentId } = scope(req);
-    // The same scope the reviews list uses: an organization answers its own reviews; an
-    // individual answers only reviews of their own agent profile.
-    const review = organizationId
-      ? await queryOne(
-          "SELECT id, public_id FROM reviews WHERE public_id = ? AND organization_id = ? AND deleted_at IS NULL",
-          [req.params.id, organizationId]
-        )
-      : agentId
-        ? await queryOne(
-            "SELECT id, public_id FROM reviews WHERE public_id = ? AND subject_type = 'agent' AND subject_id = ? AND deleted_at IS NULL",
-            [req.params.id, agentId]
-          )
-        : null;
+    // The same scope the reviews list uses; only a published review can be answered in public.
+    const found = await scopedReview(req, req.params.id);
+    const review = found?.status === "published" ? found : null;
     if (!review) throw AppError.notFound("That review was not found.");
     await execute(
       `INSERT INTO review_responses (review_id, responder_user_id, body, status, created_at)

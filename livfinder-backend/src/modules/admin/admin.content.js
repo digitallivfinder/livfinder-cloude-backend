@@ -1,7 +1,7 @@
 import {
   query, queryOne, queryValue, adminPagination, adminList, int, num, bool, isoDate, frontendCategoryId, applyColumnFilters, csvList, referenceNumber,
 } from "./admin.shared.js";
-import { htmlToBlocks } from "../../serializers/editorial.js";
+import { htmlToBlocks, postCanonicalOverride, postFaq } from "../../serializers/editorial.js";
 import * as options from "./admin.options.js";
 
 /**
@@ -57,7 +57,7 @@ export async function listAdminArticles({ status = "all", search = "", category 
       `SELECT DISTINCT p.id, p.public_id, p.title, p.slug, p.excerpt, p.status, p.visibility,
               p.post_type, p.cover_image_url, p.cover_image_alt, p.reading_time_minutes,
               p.published_at, p.scheduled_for, p.is_featured, p.view_count, p.created_at, p.updated_at,
-              p.seo_title, p.seo_description, p.canonical_url, p.is_indexable,
+              p.seo_title, p.seo_description, p.seo_keywords, p.canonical_url, p.og_image_url, p.faq, p.is_indexable,
               au.public_id AS author_public_id, au.name AS author_name, au.slug AS author_slug,
               au.avatar_url AS author_avatar
          FROM posts p ${joins.join("\n")} ${where}
@@ -140,7 +140,15 @@ function serializeAdminArticle(row, terms) {
     primaryTopic: byTaxonomy("topic")[0] ? { slug: byTaxonomy("topic")[0].slug, label: byTaxonomy("topic")[0].name } : null,
     tags: byTaxonomy("tag").map((term) => term.name),
     destinationSlug: byTaxonomy("destination")[0]?.slug ?? null,
-    seo: { title: row.seo_title, description: row.seo_description, canonical: row.canonical_url, indexable: bool(row.is_indexable) },
+    seo: {
+      title: row.seo_title,
+      description: row.seo_description,
+      keywords: row.seo_keywords || "",
+      canonical: postCanonicalOverride(row) || "",
+      ogImage: row.og_image_url || "",
+      indexable: bool(row.is_indexable),
+    },
+    faq: postFaq(row.faq),
     createdAt: isoDate(row.created_at),
     updatedAt: isoDate(row.updated_at),
   };
@@ -458,7 +466,8 @@ const REVIEW_TARGET_TITLE = `COALESCE(CASE r.subject_type
     WHEN 'agent' THEN (SELECT tu.display_name FROM agents ta LEFT JOIN users tu ON tu.id = ta.user_id WHERE ta.id = r.subject_id)
   END, (SELECT ro.name FROM organizations ro WHERE ro.id = r.organization_id))`;
 const REVIEW_FILTERS = [
-  { type: "in", key: "status", column: "r.status" },
+  // The screen calls a hidden review "archived" (reviews.status has no "archived").
+  { type: "in", key: "status", column: "r.status", map: (value) => (value === "archived" ? "hidden" : value) },
   { type: "in", key: "targetType", column: "r.subject_type" },
   // The stars the Rating column draws.
   { type: "in", key: "rating", column: "ROUND(r.rating)", map: (value) => (/^[1-5]$/.test(value) ? Number(value) : null) },
@@ -470,7 +479,7 @@ const REVIEW_FILTERS = [
   { type: "date", keys: ["dateFrom", "dateTo"], column: "r.created_at" },
 ];
 
-export async function listAdminReviews({ status = "all", search = "", targetType = "", rating = "", sort = "newest", page = 1, pageSize = 10, ...columnFilters } = {}) {
+export async function listAdminReviews({ status = "all", search = "", targetType = "", rating = "", sort = "newest", page = 1, pageSize = 10, onlyPublicId = null, ...columnFilters } = {}) {
   const conditions = ["r.deleted_at IS NULL"];
   const params = [];
   // The Reviews screen has always shown a "Sort by" control; it was never read here.
@@ -481,6 +490,10 @@ export async function listAdminReviews({ status = "all", search = "", targetType
   if (search) {
     conditions.push("(r.title LIKE ? OR r.body LIKE ? OR r.author_name LIKE ?)");
     params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+  }
+  if (onlyPublicId) {
+    conditions.push("r.public_id = ?");
+    params.push(onlyPublicId);
   }
 
   const where = `WHERE ${conditions.join(" AND ")}`;
@@ -506,7 +519,7 @@ export async function listAdminReviews({ status = "all", search = "", targetType
     queryOne(
       `SELECT COUNT(*) AS total, AVG(rating) AS averageRating,
               SUM(status = 'published') AS published, SUM(status = 'pending') AS pending,
-              SUM(status = 'rejected') AS rejected, SUM(status = 'archived') AS archived
+              SUM(status = 'rejected') AS rejected, SUM(status = 'hidden') AS archived
          FROM reviews WHERE deleted_at IS NULL`
     ),
   ]);
@@ -529,7 +542,7 @@ export async function listAdminReviews({ status = "all", search = "", targetType
       rating: num(row.rating),
       title: row.title,
       body: row.body,
-      status: row.status,
+      status: row.status === "hidden" ? "archived" : row.status,
       internalNotes: row.moderation_note,
       moderation: { note: row.moderation_note, by: row.moderated_by_name, at: isoDate(row.moderated_at) },
       verified: bool(row.is_verified_transaction),
@@ -563,11 +576,10 @@ export async function listAdminReviews({ status = "all", search = "", targetType
 }
 
 export async function getAdminReview(identifier) {
-  const result = await listAdminReviews({ pageSize: 1, search: "" });
-  const row = await queryOne("SELECT id FROM reviews WHERE public_id = ? LIMIT 1", [identifier]);
-  if (!row) return null;
-  const single = await listAdminReviews({ pageSize: 200 });
-  return single.items.find((item) => item.id === identifier) || null;
+  // Read just this review. It used to load the newest 200 and search them, so any older review
+  // opened as "not found".
+  const single = await listAdminReviews({ pageSize: 1, onlyPublicId: String(identifier) });
+  return single.items[0] || null;
 }
 
 /**

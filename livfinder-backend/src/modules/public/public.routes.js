@@ -10,11 +10,13 @@ import * as locationsRepo from "../locations/locations.repository.js";
 import * as editorialRepo from "../editorial/editorial.repository.js";
 import * as optionsRepo from "./options.repository.js";
 import * as sitemapRepo from "./sitemap.repository.js";
+import { noindexOverridePaths, seoOverrideForPath } from "../seo/seoPages.service.js";
 import * as llmsRepo from "./llms.repository.js";
 import * as hubSummaryRepo from "./hubSummary.repository.js";
 import { listingSearchQuery, slugParam, locationsQuery, paginationQuery } from "./public.schemas.js";
 import { resolveCategory } from "../../utils/categories.js";
 import { query } from "../../db/query.js";
+import { readSiteStatus } from "./siteStatus.js";
 
 const router = Router();
 
@@ -201,6 +203,15 @@ router.get(
       })
     );
   })
+);
+
+/**
+ * Launch controls (0089): whether the website is in Coming soon mode and each category's
+ * availability. The website's middleware, its navigation and the portals all read this.
+ */
+router.get(
+  "/site-status",
+  asyncHandler(async (req, res) => res.json(detailResponse(await readSiteStatus())))
 );
 
 /* --------------------------------------------------------------------------
@@ -736,8 +747,17 @@ router.get(
       page: req.query.page ? Number(req.query.page) : undefined,
       pageSize: req.query.pageSize ? Math.min(sitemapRepo.SITEMAP_PAGE_SIZE, Number(req.query.pageSize)) : undefined,
     });
-    return res.json({ data: entries });
+    if (!Array.isArray(entries)) return res.json({ data: entries });
+    // A page an admin marked noindex (SEO → Pages) is not offered to search engines.
+    const hidden = await noindexOverridePaths();
+    return res.json({ data: hidden.size ? entries.filter((entry) => !hidden.has(entry.url)) : entries });
   })
+);
+
+// Admin SEO → Pages: the hand-written SEO for one public path, or null when it has none.
+router.get(
+  "/seo-overrides",
+  asyncHandler(async (req, res) => res.json({ data: await seoOverrideForPath(String(req.query.path || "")) }))
 );
 
 // What a browse page says about itself (intro paragraph and FAQ): counts, price range, top types

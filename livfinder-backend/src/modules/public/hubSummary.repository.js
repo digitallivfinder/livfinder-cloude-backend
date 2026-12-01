@@ -12,6 +12,7 @@ const KIND_TO_ROOT = { "real-estate": 1, cars: 2, yachts: 3, jets: 4, helicopter
 const likePrefix = (path) => `${String(path).replace(/[\\%_]/g, (char) => `\\${char}`)}/%`;
 
 export async function hubSummary(category, path) {
+  if (category === "projects") return projectHubSummary(path);
   const rootId = KIND_TO_ROOT[category];
   const clean = `/${String(path || "").split("?")[0].split("/").filter(Boolean).join("/")}`;
   if (!rootId || !clean.startsWith(`/${category}`)) return null;
@@ -71,6 +72,53 @@ export async function hubSummary(category, path) {
     children: [...children.entries()]
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       // Twelve: the intro names the top three, the page's "Browse" links show them all.
+      .slice(0, 12)
+      .map(([url, count]) => ({ url, count })),
+  };
+}
+
+/**
+ * The same facts for a Developments location page (`/projects/united-arab-emirates/dubai`), from
+ * `project_search` (published, public developments only): how many developments, how many
+ * developers build them, the range of starting prices and the busiest areas beneath. Same shape
+ * as a marketplace summary, so the website writes it with the same helpers; `sale` holds the
+ * starting prices and `companies` the developers.
+ */
+async function projectHubSummary(path) {
+  const clean = `/${String(path || "").split("?")[0].split("/").filter(Boolean).join("/")}`;
+  if (!clean.startsWith("/projects")) return null;
+  const where = clean === "/projects" ? "1 = 1" : "canonical_path LIKE ?";
+  const params = clean === "/projects" ? [] : [likePrefix(clean)];
+  const [totals, paths, baseCurrency] = await Promise.all([
+    query(
+      `SELECT COUNT(*) AS total, COUNT(DISTINCT developer_brand_id) AS developers,
+              MIN(min_price_base) AS min_base, MAX(min_price_base) AS max_base
+         FROM project_search WHERE ${where}`,
+      params
+    ),
+    query(`SELECT canonical_path FROM project_search WHERE ${where}`, params),
+    queryValue("SELECT code FROM currencies WHERE is_base = 1 LIMIT 1", []),
+  ]);
+  const row = totals[0] || {};
+  const depth = clean.split("/").filter(Boolean).length;
+  const children = new Map();
+  for (const { canonical_path: projectPath } of paths) {
+    const segments = String(projectPath).split("/").filter(Boolean);
+    // The last segment is the development itself; a child location page sits above it.
+    if (segments.length <= depth + 1) continue;
+    const child = `/${segments.slice(0, depth + 1).join("/")}`;
+    children.set(child, (children.get(child) || 0) + 1);
+  }
+  return {
+    path: clean,
+    total: Number(row.total || 0),
+    sale: { count: Number(row.total || 0), minPrice: row.min_base == null ? null : Number(row.min_base), maxPrice: row.max_base == null ? null : Number(row.max_base) },
+    rentCount: 0,
+    currency: baseCurrency || null,
+    companies: Number(row.developers || 0),
+    types: [],
+    children: [...children.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .slice(0, 12)
       .map(([url, count]) => ({ url, count })),
   };

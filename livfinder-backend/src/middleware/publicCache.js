@@ -27,6 +27,8 @@ const ROUTE_TAGS = [
   [/^\/(blogs|editorial|articles|authors)(\/|$)/, [TAGS.editorial, TAGS.organizations]],
   [/^\/(country-codes)(\/|$)/, [TAGS.locations]],
   [/^\/(feed-formats|listing-formats)(\/|$)/, [TAGS.taxonomy]],
+  // seo_page_overrides is a `seo_` table, which cacheTags.js files under taxonomy.
+  [/^\/(seo-overrides)(\/|$)/, [TAGS.taxonomy]],
 ];
 
 export function tagsForPath(path) {

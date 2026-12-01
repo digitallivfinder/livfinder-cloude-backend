@@ -225,6 +225,15 @@ describe("Selling through a social button", () => {
     expect(back.headers.location).toMatch(/\/signup\?oauth=cancelled$/);
   });
 
+  it("lets the person pick a Google account and sends a stale attempt back to the page with a notice", async () => {
+    const person = client();
+    const { response } = await start(person, "");
+    expect(new URL(response.headers.location).searchParams.get("prompt")).toBe("select_account");
+    const back = await person.agent.get("/v1/auth/oauth/google/callback?code=c&state=not-the-one");
+    expect(back.status).toBe(302);
+    expect(back.headers.location).toMatch(/\/login\?oauth=failed$/);
+  });
+
   afterAll(() => {
     delete process.env.OAUTH_GOOGLE_CLIENT_ID;
     delete process.env.OAUTH_GOOGLE_CLIENT_SECRET;

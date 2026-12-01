@@ -90,7 +90,15 @@ export function serializeTerm(row) {
     cover: row.cover_image_url || null,
     postCount: int(row.post_count) ?? 0,
     featured: bool(row.is_featured),
+    // A destination tied to a location links to that place's property browse page.
+    browsePath: locationBrowsePath(row.location_path),
   };
+}
+
+/** "/real-estate/<location path>" for a destination's location, or null. */
+export function locationBrowsePath(locationPath) {
+  const path = String(locationPath || "").replace(/^\/+|\/+$/g, "");
+  return path ? `/real-estate/${path}` : null;
 }
 
 /**
@@ -131,6 +139,7 @@ export function serializeArticle(row, { terms = [], author = null, includeBody =
       name: term.name,
       country: term.name,
       region: null,
+      browsePath: locationBrowsePath(term.location_path),
     })),
     author: serializeAuthor(author),
     // Full timestamps, not just the day: the website reads these as "2 hours ago" for
@@ -144,16 +153,48 @@ export function serializeArticle(row, { terms = [], author = null, includeBody =
     featuredPriority: bool(row.is_pinned) ? 1 : null,
     trending: bool(row.is_pinned) || (int(row.view_count) ?? 0) > 500,
     viewCount: int(row.view_count) ?? 0,
-    canonicalUrl: row.canonical_url || `/blogs/${row.slug}`,
+    canonicalUrl: postCanonicalOverride(row) || `/blogs/${row.slug}`,
     seo: {
       title: row.seo_title || row.title,
       description: row.seo_description || row.excerpt || "",
       indexable: bool(row.is_indexable),
+      keywords: splitKeywords(row.seo_keywords),
+      ogImage: row.og_image_url || null,
+      // Set only for a story first published elsewhere; the page then points search engines there.
+      canonical: postCanonicalOverride(row),
     },
+    faq: postFaq(row.faq),
     relatedArticleIds: [],
     explicitDenyFlags: [],
     ...(includeBody ? { body: row.body_format === "blocks" ? jsonField(row.body, []) : htmlToBlocks(row.body) } : {}),
   };
+}
+
+/**
+ * The editor's canonical, or null when the article is its own canonical. Rows written before
+ * 2026-11-26 stored their own path ("/blogs/<slug>") here, which is not an override.
+ */
+export function postCanonicalOverride(row) {
+  const value = String(row?.canonical_url || "").trim();
+  return /^https?:\/\//i.test(value) ? value : null;
+}
+
+/** "villa, dubai , ,marina" → ["villa", "dubai", "marina"]. */
+export function splitKeywords(value) {
+  return String(value || "")
+    .split(",")
+    .map((keyword) => keyword.trim())
+    .filter(Boolean);
+}
+
+/** Article FAQ items with both a question and an answer. */
+export function postFaq(value) {
+  const items = jsonField(value, []);
+  return Array.isArray(items)
+    ? items
+        .filter((item) => item && String(item.question || "").trim() && String(item.answer || "").trim())
+        .map((item) => ({ question: String(item.question).trim(), answer: String(item.answer).trim() }))
+    : [];
 }
 
 function formatLabel(postType) {

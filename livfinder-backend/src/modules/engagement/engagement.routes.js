@@ -16,6 +16,7 @@ import { listFavourites, listSavedSearches } from "../portal/engagement.reposito
 import { resolveCategory } from "../../utils/categories.js";
 import { resolveLocation } from "../locations/locations.repository.js";
 import { emailStaff, queueEmail } from "../email/send.js";
+import { REVIEW_SUBJECTS, reviewEligibility, submitReview } from "../reviews/reviews.service.js";
 import { emailNewBooking, emailNewInquiry, emailNewOffer } from "../email/events.js";
 import env from "../../config/env.js";
 import net from "node:net";
@@ -137,6 +138,40 @@ router.get(
       [req.auth.user.id]
     );
     return res.json({ data: rows.map((row) => row.public_id) });
+  })
+);
+
+/* -------------------------------------------------------------------------- */
+/* Reviews of a company or an agent (reviews.service.js)                        */
+/* -------------------------------------------------------------------------- */
+
+const reviewSubjectQuery = z.object({ type: z.enum(REVIEW_SUBJECTS), slug: z.string().trim().min(1).max(200) });
+
+router.get(
+  "/reviews/eligibility",
+  requireAuth,
+  validate({ query: reviewSubjectQuery }),
+  asyncHandler(async (req, res) => {
+    const params = q(req);
+    return res.json(detailResponse(await reviewEligibility({ user: req.auth.user, type: params.type, slug: params.slug })));
+  })
+);
+
+router.post(
+  "/reviews",
+  writeLimiter,
+  requireAuth,
+  validate({
+    body: reviewSubjectQuery.extend({
+      rating: z.coerce.number().int().min(1, "Choose a rating.").max(5),
+      title: z.string().trim().max(120).optional().or(z.literal("")),
+      body: z.string().trim().min(20, "Write at least 20 characters about your experience.").max(3000),
+    }),
+  }),
+  asyncHandler(async (req, res) => {
+    const result = await submitReview({ user: req.auth.user, ...req.body });
+    await auditFromRequest(req, { action: result.updated ? "review.updated" : "review.created", subjectType: "review", subjectLabel: `${req.body.type}:${req.body.slug}` });
+    return res.status(result.updated ? 200 : 201).json(detailResponse(result));
   })
 );
 

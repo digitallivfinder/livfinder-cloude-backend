@@ -12,6 +12,7 @@ import { ulid, sha256, randomToken } from "../../utils/ids.js";
 import { slugify } from "../../utils/slug.js";
 import { resolveCategory, frontendCategoryId, CATEGORY_DEFINITIONS } from "../../utils/categories.js";
 import { resolveLocation } from "../locations/locations.repository.js";
+import { readSiteStatus, rootCategoryAvailability } from "../public/siteStatus.js";
 import { serializeAgent } from "../../serializers/organization.js";
 import { getAssetByPublicId } from "../media/media.service.js";
 import { isoDate, int, bool, num } from "../../serializers/primitives.js";
@@ -462,7 +463,29 @@ async function accountIdForOrganization(organizationId) {
   return queryValue("SELECT account_id FROM organizations WHERE id = ? LIMIT 1", [organizationId]);
 }
 
+/** Coming soon and Off categories (0089) are locked: no listings, no access requests. */
+async function assertCategoryOpen(definition) {
+  const availability = await rootCategoryAvailability(definition.rootId);
+  if (availability === "off") throw AppError.forbidden(`${definition.label} is switched off.`);
+  if (availability === "coming_soon") throw AppError.forbidden(`${definition.label} is coming soon.`);
+}
+
+/**
+ * An Off category (0089) is left out. A Coming soon one is listed but cannot be requested; the
+ * rest carry their availability.
+ */
 export async function categoryAccess(organizationId) {
+  const [rows, siteStatus] = await Promise.all([categoryAccessRows(organizationId), readSiteStatus()]);
+  const availability = new Map(siteStatus.categories.map((entry) => [entry.frontendId, entry.availability]));
+  return rows
+    .map((row) => ({ ...row, availability: availability.get(row.categoryId) || "live" }))
+    .filter((row) => row.availability !== "off")
+    .map((row) => (row.availability === "coming_soon" && row.status === "available"
+      ? { ...row, status: "unavailable", unavailableReason: "Coming soon." }
+      : row));
+}
+
+async function categoryAccessRows(organizationId) {
   const accountId = organizationId ? await accountIdForOrganization(organizationId) : null;
   if (!accountId) {
     return CATEGORY_DEFINITIONS.map((definition) => ({
@@ -531,6 +554,7 @@ export async function assertCategoryAccess({ organizationId, accountId: ownAccou
   if (!approved) {
     throw AppError.forbidden("This account has not been approved to list in that category.");
   }
+  await assertCategoryOpen(definition);
   // The account type still decides, even over a stale grant (sellerType.js).
   await assertSellerTypeAllowsCategory(accountId, definition.rootId);
   return true;
@@ -542,6 +566,7 @@ export async function requestCategoryAccess({ organizationId, categoryId, note, 
   const accountId = await accountIdForOrganization(organizationId);
   if (!accountId) throw AppError.notFound("That account was not found.");
   await assertSellerTypeAllowsCategory(accountId, definition.rootId);
+  await assertCategoryOpen(definition);
 
   const existing = await queryOne(
     `SELECT aca.id, aca.status FROM account_category_access aca

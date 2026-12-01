@@ -20,6 +20,12 @@ const STATIC_PATHS = [
   { url: "/agents", priority: 0.7, changeFrequency: "weekly" },
   { url: "/contact-us", priority: 0.4, changeFrequency: "monthly" },
   { url: "/sitemap", priority: 0.3, changeFrequency: "weekly" },
+  // Trust pages (frontend _data/legalPages.js).
+  { url: "/about", priority: 0.4, changeFrequency: "monthly" },
+  { url: "/listing-policy", priority: 0.3, changeFrequency: "monthly" },
+  { url: "/privacy", priority: 0.2, changeFrequency: "yearly" },
+  { url: "/terms", priority: 0.2, changeFrequency: "yearly" },
+  { url: "/cookies", priority: 0.2, changeFrequency: "yearly" },
 ];
 
 const KIND_TO_ROOT = { properties: 1, "real-estate": 1, cars: 2, yachts: 3, jets: 4, helicopters: 5, watches: 6 };
@@ -263,6 +269,8 @@ export async function sitemapEntries(kind = "all", { category, page, pageSize, m
       `SELECT slug, title, cover_image_url, updated_at FROM posts
         WHERE status = 'published' AND visibility = 'public' AND deleted_at IS NULL
           AND published_at <= NOW(3) AND is_indexable = 1
+          -- A story whose canonical is another site's page is not ours to list.
+          AND (canonical_url IS NULL OR canonical_url NOT REGEXP '^https?://')
         ORDER BY published_at DESC LIMIT 5000`,
       []
     );

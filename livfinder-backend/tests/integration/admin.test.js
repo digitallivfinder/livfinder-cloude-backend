@@ -588,6 +588,37 @@ describe("editorial", () => {
     expect(publicRead.body.data.body[0]).toMatchObject({ type: "paragraph", text: "First paragraph." });
   });
 
+  it("saves the article's SEO fields and serves them on the public story", async () => {
+    expect(articleId).toBeTruthy();
+    const faq = [{ question: "Is Dubai Marina walkable?", answer: "Yes, along the promenade." }];
+    const saved = await superAdmin.send("patch", `/v1/admin/articles/${articleId}`, {
+      seoKeywords: "dubai marina, waterfront ,",
+      ogImageUrl: "https://cdn.example.com/card.jpg",
+      canonicalUrl: "",
+      indexable: true,
+      faq,
+    });
+    expect(saved.status).toBe(200);
+
+    const admin = await superAdmin.get(`/v1/admin/articles/${articleId}`);
+    expect(admin.body.data.seo).toMatchObject({ keywords: "dubai marina, waterfront ,", ogImage: "https://cdn.example.com/card.jpg", canonical: "", indexable: true });
+    expect(admin.body.data.faq).toEqual(faq);
+
+    const { slug } = await queryOne("SELECT slug FROM posts WHERE public_id = ?", [articleId]);
+    const story = (await client().get(`/v1/public/blogs/${slug}`)).body.data;
+    expect(story.seo).toMatchObject({ keywords: ["dubai marina", "waterfront"], ogImage: "https://cdn.example.com/card.jpg", canonical: null });
+    expect(story.faq).toEqual(faq);
+
+    // A story first published elsewhere points there and leaves the sitemap.
+    await superAdmin.send("patch", `/v1/admin/articles/${articleId}`, { canonicalUrl: "https://example.com/original-story" });
+    expect((await client().get(`/v1/public/blogs/${slug}`)).body.data.seo.canonical).toBe("https://example.com/original-story");
+    const sitemap = await client().get("/v1/public/sitemap?kind=blogs");
+    expect(JSON.stringify(sitemap.body)).not.toContain(`/blogs/${slug}"`);
+
+    const invalid = await superAdmin.send("patch", `/v1/admin/articles/${articleId}`, { canonicalUrl: "not a url" });
+    expect(invalid.status).toBe(422);
+  });
+
   it("refuses to publish for an editor without the publish permission", async () => {
     const editor = client();
     await editor.login(await adminEmail("editor"), PASSWORD);
@@ -599,5 +630,51 @@ describe("editorial", () => {
     if (hasPublish) return;
     const response = await editor.send("post", "/v1/admin/articles", { title: "Should not publish", status: "published" });
     expect(response.status).toBe(403);
+  });
+});
+
+describe("SEO → Pages", () => {
+  const path = "/real-estate/zz-integration-seo-page";
+  afterAll(async () => {
+    await execute("DELETE FROM seo_page_overrides WHERE path IN (?, '/contact-us')", [path]);
+  });
+
+  it("saves an override that the public site reads, and keeps noindex pages out of the sitemap", async () => {
+    const created = await superAdmin.send("post", "/v1/admin/seo/pages", {
+      path: `https://livfinder.com${path.toUpperCase()}/?page=2`,
+      title: "Integration SEO title",
+      description: "A hand-written description long enough to read like a real one.",
+      h1: "{count} homes in the integration test",
+      keywords: "one, two , ,three",
+      introHtml: '<p>Intro <a href="/real-estate">link</a><script>x</script></p>',
+      faq: [{ question: "Is this a test?", answer: "Yes." }, { question: "", answer: "dropped" }],
+    });
+    expect(created.status).toBe(201);
+    expect(created.body.data).toMatchObject({ path, keywords: "one, two, three", introHtml: '<p>Intro <a href="/real-estate">link</a></p>', noindex: false });
+    expect(created.body.data.faq).toHaveLength(1);
+
+    const duplicate = await superAdmin.send("post", "/v1/admin/seo/pages", { path });
+    expect(duplicate.status).toBe(409);
+    expect((await superAdmin.send("post", "/v1/admin/seo/pages", { path: "/admin/users" })).status).toBe(422);
+
+    const publicRead = await client().get(`/v1/public/seo-overrides?path=${encodeURIComponent(path)}`);
+    expect(publicRead.body.data).toMatchObject({ title: "Integration SEO title", keywords: ["one", "two", "three"], noindex: false });
+
+    // noindex on a static page takes it out of the sitemap.
+    const contact = await superAdmin.send("post", "/v1/admin/seo/pages", { path: "/contact-us", noindex: true });
+    expect(contact.status).toBe(201);
+    const statics = await client().get("/v1/public/sitemap?kind=static");
+    expect(statics.body.data.map((entry) => entry.url)).not.toContain("/contact-us");
+
+    const id = created.body.data.id;
+    const updated = await superAdmin.send("patch", `/v1/admin/seo/pages/${id}`, { active: false });
+    expect(updated.body.data.active).toBe(false);
+    expect((await client().get(`/v1/public/seo-overrides?path=${encodeURIComponent(path)}`)).body.data).toBeNull();
+
+    const list = await superAdmin.get("/v1/admin/seo/pages?search=zz-integration");
+    expect(list.body.items.map((item) => item.path)).toContain(path);
+
+    expect((await superAdmin.send("delete", `/v1/admin/seo/pages/${id}`)).status).toBe(200);
+    expect((await client().send("post", "/v1/admin/seo/pages", { path: "/cars" })).status).toBe(401);
   });
 });

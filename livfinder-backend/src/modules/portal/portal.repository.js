@@ -4,6 +4,7 @@ import { bool, int, isoDate, isoDay, num } from "../../serializers/primitives.js
 import { frontendCategoryId, categoryByRootId } from "../../utils/categories.js";
 import { qualityBand } from "../quality/listingQuality.js";
 import { agentInquiryClause } from "./agentScope.js";
+import { portalCategoryCondition } from "../public/siteStatus.js";
 
 /**
  * Portal read model.
@@ -224,6 +225,9 @@ export async function listAccountListings({
 }) {
   const conditions = ["l.account_id = ?", "l.deleted_at IS NULL"];
   const params = [accountId];
+  // A category an admin set to Coming soon or Off (0089) is locked in the portal, its listings with it.
+  const notOff = await portalCategoryCondition("l.root_category_id");
+  if (notOff) conditions.push(notOff);
   // Table header filters (portal ListingCollection). The tabs keep `status`; the Status column
   // filter sends several of the same tab values as `statusIn`.
   applyColumnFilters([
@@ -299,13 +303,14 @@ export async function listAccountListings({
     // The counters read the same rows the tabs then show, from the view that
     // exists for exactly this reason.
     // An agent's tabs count their own listings, the same rows their list shows.
-    agentId
+    agentId || notOff
       ? queryOne(
           `SELECT COUNT(*) AS total, SUM(status = 'active') AS active, SUM(status = 'pending_review') AS pending,
                   SUM(status = 'draft') AS drafts, SUM(status IN ('sold','rented')) AS sold_rented,
                   SUM(status = 'expired') AS expired, SUM(status = 'rejected') AS rejected
-             FROM listings WHERE account_id = ? AND agent_id = ? AND deleted_at IS NULL`,
-          [accountId, agentId]
+             FROM listings l WHERE l.account_id = ? AND l.deleted_at IS NULL
+              ${agentId ? "AND l.agent_id = ?" : ""} ${notOff ? `AND ${notOff}` : ""}`,
+          agentId ? [accountId, agentId] : [accountId]
         )
       : queryOne(
           `SELECT total, active, pending, drafts, sold_rented, expired, rejected
