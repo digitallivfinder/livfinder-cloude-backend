@@ -8,9 +8,9 @@ import { ASSET_CONFIGS, buildAssetVocabulary, findAssetModels, loadAssetVocabula
 
 export { modelMatches };
 
-/** `makes`, `bodyTypes`, `conditions`, `sellers` as cars' option lists. Pure. */
-export function buildCarVocabulary({ makes = [], bodyTypes = [], sellers = [] } = {}) {
-  return buildAssetVocabulary("cars", { brands: makes, types: bodyTypes, sellers });
+/** `makes`, `bodyTypes`, `sellers` and `options` (colours, fuel, gearbox) as cars' option lists. Pure. */
+export function buildCarVocabulary({ makes = [], bodyTypes = [], sellers = [], options = {} } = {}) {
+  return buildAssetVocabulary("cars", { brands: makes, types: bodyTypes, sellers, options });
 }
 
 export function parseCarQuery(input, vocabulary) {

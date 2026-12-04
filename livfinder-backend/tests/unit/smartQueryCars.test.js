@@ -17,12 +17,19 @@ const vocabulary = buildCarVocabulary({
   bodyTypes: BODY_TYPES,
   conditions: [{ value: "new", label: "New" }, { value: "used", label: "Used" }, { value: "certified_pre_owned", label: "Certified pre-owned" }],
   sellers: [{ value: "company", label: "Dealer" }, { value: "individual", label: "Private seller" }],
+  options: {
+    exteriorColor: ["black", "white", "red", "green", "grey"].map((value) => ({ value, label: value })),
+    interiorColor: ["black", "tan", "red"].map((value) => ({ value, label: value })),
+    fuelType: [{ value: "petrol", label: "Petrol" }],
+    transmission: [{ value: "dual_clutch", label: "Dual clutch" }, { value: "manual", label: "Manual" }],
+  },
 });
 
 const model = (makeSlug, slug, label, listingCount = 1) => ({ id: `model:${makeSlug}:${slug}`, slug, label, value: `model:${makeSlug}:${slug}`, type: "model", parent: make(makeSlug, MAKES.find((m) => m.slug === makeSlug).label), listingCount });
 const MODELS = [
   model("porsche", "911-turbo-s", "911 Turbo S", 3), model("porsche", "911-gt3-rs", "911 GT3 RS", 1), model("porsche", "cayenne", "Cayenne"),
   model("ferrari", "sf90", "SF90 Stradale"), model("rolls-royce", "cullinan", "Cullinan"), model("range-rover", "sport", "Sport"),
+  model("mercedes-benz", "g-class", "G-Class"),
 ];
 /** Stands in for /filter-options/cars/carModel: names starting with the first word, under the make when given. */
 const findModels = vi.fn(async (phrase, { make: under } = {}) =>
@@ -58,10 +65,24 @@ describe("smart search reader, cars: understood filters", () => {
     ["porsche over 5000 km", { mileageMin: 5000 }, null, null],
     ["new porsche", { condition: "new" }, null, null],
     ["used ferrari from a dealer", { condition: "used", listedBy: ["company"] }, null, null],
+    // Colours, fuel and gearbox; nicknames (2026-12-04).
+    ["red ferrari with tan interior", { make: { slug: "ferrari" }, exteriorColor: "red", interiorColor: "tan" }, null, null],
+    ["red interior", { interiorColor: "red", exteriorColor: null }, null, null],
+    ["grey porsche pdk", { exteriorColor: "grey", transmission: "dual_clutch" }, null, null],
+    ["manual 911", { transmission: "manual" }, null, "911"],
+    ["diesel bmw", { make: { slug: "bmw" }, fuelType: null }, null, "diesel"],
+    ["g wagon", { model: { slug: "g-class" } }, null, null],
+    ["black g63", { model: { slug: "g-class" }, exteriorColor: "black" }, null, null],
+    ["gt3 rs", { model: { slug: "911-gt3-rs" } }, null, null],
+    ["911 turbo s", { model: { slug: "911-turbo-s" } }, null, null],
+    ["10k-30k km", { mileageMin: 10_000, mileageMax: 30_000, priceMin: null }, null, null],
+    ["rs6", { priceMax: null, priceCurrency: null }, null, "rs6 avant"],
+    ["ferrari for sale gcc spec", { make: { slug: "ferrari" } }, null, null],
     ["certified pre owned bmw private seller", { condition: "certified_pre_owned", listedBy: ["individual"] }, null, null],
     ["ferrari new york", { condition: null }, "city:2", null],
     ["ferrari 250k - 400k", { priceMin: 250_000, priceMax: 400_000 }, null, null],
-    ["ferrari with red interior", { make: { slug: "ferrari" } }, null, "red interior"],
+    // Since 2026-12-04 the interior colour is a filter.
+    ["ferrari with red interior", { make: { slug: "ferrari" }, interiorColor: "red", exteriorColor: null }, null, null],
     ["zzqx", { make: null, model: null }, null, "zzqx"],
     // Makes take two typos from 6 letters; "farafi" is a known misspelling (2026-12-03).
     ["farari", { make: { slug: "ferrari" } }, null, null],

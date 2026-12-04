@@ -264,6 +264,14 @@ export function parseQuery(input, vocabulary) {
   // "brand new" says nothing a filter can hold, and "new" alone must stay for New York.
   let text = normalizeText(input).replace(/(?<![\p{L}\p{N}])brand\s+new(?![\p{L}\p{N}])/gu, ` ${BREAK} `);
   const keywordParts = [];
+  // A developer's full name before anything else can take its words ("Sobha Realty", "Red Sea Global").
+  let developer = null;
+  for (const entry of (vocabulary.developers || []).filter((item) => item.early)) {
+    text = text.replace(new RegExp(`${B}${phrasePattern(entry.phrase)}${E}`, "gu"), () => {
+      developer = developer || { value: entry.value, label: entry.label };
+      return ` ${BREAK} `;
+    });
+  }
   const bedrooms = new Set();
   const bathrooms = new Set();
   const area = { min: null, max: null };
@@ -357,6 +365,7 @@ export function parseQuery(input, vocabulary) {
     bedrooms: [...bedrooms].sort((a, b) => parseInt(a, 10) - parseInt(b, 10)),
     bathrooms: [...bathrooms].sort((a, b) => parseInt(a, 10) - parseInt(b, 10)),
     furnishing: furnishing.value,
+    developer,
     areaMin: area.min,
     areaMax: area.max,
     priceMin: prices.priceMin,

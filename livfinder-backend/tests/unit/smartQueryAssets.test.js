@@ -82,6 +82,11 @@ describe("smart search reader: yachts, jets, helicopters, watches", () => {
     ["watches", "new rolex", { condition: "unworn" }, null, null],
     ["watches", "rolex gold 2021", { caseMaterial: "yellow_gold", yearMin: 2021 }, null, null],
     ["watches", "zzqx watch", { brand: null }, null, "zzqx"],
+    // Nicknames (2026-12-04).
+    ["watches", "audemar piguet", { brand: { slug: "audemars-piguet" } }, null, null],
+    ["watches", "ss rolex", { brand: { slug: "rolex" }, caseMaterial: "steel" }, null, null],
+    ["helicopters", "eurocopter", { brand: { slug: "airbus-helicopters" } }, null, null],
+    ["yachts", "yacht for sale", { brand: null }, null, null],
   ];
 
   it.each(cases)("%s: %s", async (category, text, understood, placeId, keyword) => {

@@ -183,7 +183,7 @@ const SIGNALS = {
 
 /** Whether a marketplace's reader understood words that only make sense in it. */
 const OWN_WORDS = {
-  "real-estate": (understood) => Boolean(understood.propertyType || understood.bedrooms?.length || understood.bathrooms?.length || understood.furnishing || understood.amenities?.length || understood.completionStatus || understood.market),
+  "real-estate": (understood) => Boolean(understood.propertyType || understood.bedrooms?.length || understood.bathrooms?.length || understood.furnishing || understood.developer || understood.amenities?.length || understood.completionStatus || understood.market),
   ...Object.fromEntries(Object.keys(ASSET_CONFIGS).map((category) => [category, ownWords])),
 };
 

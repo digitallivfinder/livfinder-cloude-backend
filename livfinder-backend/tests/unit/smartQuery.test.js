@@ -37,6 +37,11 @@ const vocabulary = buildVocabulary({
     { value: "pets-allowed", label: "Pets Allowed" }, { value: "central-a-c", label: "Central A/C" }, { value: "concierge-service", label: "Concierge Service" },
   ],
   furnishings: [{ value: "furnished", label: "Furnished" }, { value: "unfurnished", label: "Unfurnished" }, { value: "semi_furnished", label: "Semi Furnished" }],
+  developers: [
+    { value: "emaar-properties", label: "Emaar Properties" }, { value: "emaar-misr", label: "Emaar Misr" },
+    { value: "damac-properties", label: "DAMAC Properties" }, { value: "dubai-properties", label: "Dubai Properties" },
+    { value: "sobha-realty", label: "Sobha Realty" }, { value: "majid-al-futtaim", label: "Majid Al Futtaim" },
+  ],
 });
 
 const uae = { country: { slug: "united-arab-emirates" } };
@@ -57,6 +62,8 @@ const PLACES = [
   { id: "city:14", type: "city", label: "Pool", slug: "pool", listingCount: 0, ancestors: { country: { slug: "united-kingdom" } } },
   { id: "state:15", type: "state", label: "Tirol", slug: "tirol", listingCount: 0, ancestors: { country: { slug: "austria" } } },
   { id: "state:16", type: "state", label: "Ajman", slug: "ajman", listingCount: 0, ancestors: uae },
+  { id: "community:17", type: "community", label: "Emaar Beachfront", slug: "emaar-beachfront", listingCount: 2, ancestors: uae },
+  { id: "community:18", type: "community", label: "DAMAC Hills", slug: "damac-hills", listingCount: 1, ancestors: uae },
 ];
 
 /** Stands in for the MySQL adapter: names that start with, then contain, the phrase; most listings first. */
@@ -169,6 +176,22 @@ describe("smart search reader: understood filters", () => {
     ["$5,000/month", { priceMax: 5000, rentPeriod: "monthly", purpose: "rent" }, null, null],
     ["I am looking for a family villa", { propertyType: { value: "villas" } }, null, null],
     ["nice villa in dubai", { propertyType: { value: "villas" } }, "city:1", null],
+    // Developers (2026-12-04): New Launch + developer, after places.
+    ["emaar", { developer: { value: "emaar-properties" }, market: "new_launch" }, null, null],
+    ["villa by damac", { developer: { value: "damac-properties" }, market: "new_launch", propertyType: { value: "villas" } }, null, null],
+    ["3 bed apartment sobha dubai", { developer: { value: "sobha-realty" }, bedrooms: ["3"] }, "city:1", null],
+    ["emaar misr", { developer: { value: "emaar-misr" } }, null, null],
+    ["emaar properties", { developer: { value: "emaar-properties" } }, null, null],
+    ["maf", { developer: { value: "majid-al-futtaim" } }, null, null],
+    ["emaar beachfront", { developer: null, market: null }, "community:17", null],
+    ["damac hills villa", { developer: null }, "community:18", null],
+    // "Properties in Dubai" is what this means, not the developer Dubai Properties.
+    ["dubai properties", { developer: null }, "city:1", null],
+    ["villa dubai", { developer: null }, "city:1", null],
+    ["emaar for rent", { developer: null, market: null }, null, "emaar"],
+    ["resale emaar", { developer: null, market: "resale" }, null, "emaar"],
+    ["sobha realty", { developer: { value: "sobha-realty" } }, null, null],
+    ["sobha realty for rent", { developer: null }, null, "sobha realty"],
     ["chalet tirol", { propertyType: { value: "villas" } }, null, "tirol"],
     ["فيلا في دبي", { propertyType: null }, null, "فيلا في دبي"],
   ];

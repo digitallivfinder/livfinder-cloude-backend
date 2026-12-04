@@ -66,7 +66,7 @@ function rankPlaces(candidates, phrase, country, markets) {
  * The first place named in the leftover words, longest name first ("dubai marina" before
  * "dubai"). One place per search; every word that is not part of it is kept for text search.
  */
-export async function findPlace(segments, findLocations, { country, markets = null }) {
+export async function findPlace(segments, findLocations, { country, markets = null, reserved = null }) {
   let lookups = 0;
   let location = null;
   let alternatives = [];
@@ -81,7 +81,9 @@ export async function findPlace(segments, findLocations, { country, markets = nu
       if ((!PLACE_ALIASES[typed] && typed.length < 3) || /^[\d.,+-]+$/.test(typed)) continue;
       const phrase = PLACE_ALIASES[typed] || typed;
       lookups += 1;
-      const ranked = rankPlaces(await findLocations(phrase, { country, limit: 8 }), phrase, country, markets);
+      // A word that is a developer's name only counts as a place spelled exactly that way.
+      const found = await findLocations(phrase, { country, limit: 8 });
+      const ranked = rankPlaces(reserved?.has(phrase) ? found.filter((entity) => namesOf(entity).includes(phrase)) : found, phrase, country, markets);
       if (ranked.length) {
         [location, ...alternatives] = ranked;
         alternatives = alternatives.slice(0, 3);
@@ -159,11 +161,27 @@ function chipsFor(understood, vocabulary) {
     ["furnishing", understood.furnishing ? vocabulary.labels.furnishing?.get(understood.furnishing) || understood.furnishing : null],
     ["area", areaLabel(understood)],
     ["amenities", understood.amenities.map((value) => vocabulary.labels.amenities?.get(value) || value).join(", ") || null],
+    ["developer", understood.developer?.label || null],
     ["location", understood.location?.label || understood.location?.name || null],
     ["price", priceLabel(understood)],
     ["keyword", understood.keyword ? `“${understood.keyword}”` : null],
   ];
   return chips.filter(([, label]) => label).map(([key, label]) => ({ key, label }));
+}
+
+/**
+ * A developer named in the words no place took ("villa by emaar"). Places go first, so "Emaar
+ * Beachfront" and "DAMAC Hills" stay places. Returns the developer and the words left.
+ */
+function findDeveloper(words, developers = []) {
+  for (let size = Math.min(4, words.length); size >= 1; size -= 1) {
+    for (let index = 0; index + size <= words.length; index += 1) {
+      const phrase = words.slice(index, index + size).join(" ");
+      const developer = developers.find((entry) => entry.phrase === phrase);
+      if (developer) return { developer: { value: developer.value, label: developer.label }, words: [...words.slice(0, index), ...words.slice(index + size)] };
+    }
+  }
+  return { developer: null, words };
 }
 
 /**
@@ -174,10 +192,15 @@ function chipsFor(understood, vocabulary) {
 export async function understandQuery(text, { vocabulary, findLocations = null, purpose: chosenPurpose = null, country = null, markets = null } = {}) {
   const parsed = parseQuery(text, vocabulary);
   const place = findLocations
-    ? await findPlace(parsed.segments, findLocations, { country, markets })
+    ? await findPlace(parsed.segments, findLocations, { country, markets, reserved: new Set((vocabulary.developers || []).map((entry) => entry.phrase)) })
     : { location: null, alternatives: [], leftovers: parsed.segments.flat() };
 
   const purpose = parsed.purpose || (parsed.rentPeriod ? "rent" : null) || chosenPurpose || null;
+  // A developer is a New Launch filter, which is Buy only and not Resale: there the name stays text.
+  const named = parsed.developer ? { developer: parsed.developer, words: place.leftovers } : findDeveloper(place.leftovers, vocabulary.developers);
+  const developer = purpose !== "rent" && parsed.market !== "resale" ? named.developer : null;
+  // A full name read early but not usable (Rent, Resale) goes back to the text search.
+  const leftovers = developer ? named.words : parsed.developer ? [...place.leftovers, comparable(parsed.developer.label)] : place.leftovers;
   const type = parsed.propertyType ? vocabulary.types.get(parsed.propertyType) : null;
   // A type that belongs to one segment decides it; Plot and Whole Building ("both") keep the typed one.
   const typeSegment = type && type.segment && type.segment !== "both" ? type.segment : null;
@@ -202,10 +225,11 @@ export async function understandQuery(text, { vocabulary, findLocations = null, 
     priceCurrency: parsed.priceCurrency,
     // Off plan, Ready and the market are Buy-only (0080), as in the filters; Rent gets a duration, Yearly unless typed.
     completionStatus: rent ? null : parsed.completionStatus,
-    market: rent ? null : parsed.market,
+    market: rent ? null : developer ? "new_launch" : parsed.market,
+    developer,
     rentPeriod: rent ? parsed.rentPeriod || (offersYearly ? "yearly" : null) : null,
     location: place.location,
-    keyword: [...parsed.keywordParts, ...place.leftovers].join(" ").trim() || null,
+    keyword: [...parsed.keywordParts, ...leftovers].join(" ").trim() || null,
   };
 
   const chips = chipsFor(understood, vocabulary);

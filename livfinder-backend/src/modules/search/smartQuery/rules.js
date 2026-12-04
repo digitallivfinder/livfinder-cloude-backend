@@ -164,7 +164,30 @@ export const STOP_WORDS = new Set([
   "which", "where", "any", "some", "there", "available", "good", "great", "beautiful", "stunning", "amazing", "lovely",
   "perfect", "dream", "spacious", "modern", "brand", "family", "affordable", "budget", "investment", "invest", "roi", "high",
   "yield", "type", "space", "spaces", "close", "within", "next", "list", "plus",
+  "developer", "developers", "developed", "builder", "built",
 ]);
+
+/**
+ * Developers are known by their name without the company word ("Emaar" for Emaar Properties).
+ * These words are dropped from a developer's name to make that short name.
+ */
+export const DEVELOPER_NAME_SUFFIXES = [
+  "properties", "property", "developments", "development", "developers", "developer", "realty", "real estate",
+  "group", "company", "companies", "holding", "holdings", "llc",
+];
+
+/** Short names that are also everyday or place words, so only the full name counts ("Dubai Properties"). */
+export const DEVELOPER_SHORT_NAME_EXCEPTIONS = new Set(["dubai", "select", "related", "red sea", "eagle hills"]);
+
+/** Developers whose full name is also a place or a plain phrase ("Dubai Properties"): read only after places. */
+export const DEVELOPER_NAMES_READ_LATE = new Set(["dubai properties", "eagle hills"]);
+
+/** Other names for developers, by slug. */
+export const DEVELOPER_ALIASES = {
+  "majid-al-futtaim": ["maf"],
+  "damac-properties": ["damac"],
+  "emaar-properties": ["emaar"],
+};
 
 /** Short names people type for places, read as the place's full name. */
 export const PLACE_ALIASES = {
@@ -245,7 +268,7 @@ export const CURRENCY_WORDS = {
   GBP: ["gbp", "pounds", "pound", "£"],
   SAR: ["sar", "riyals", "riyal"],
   QAR: ["qar"],
-  INR: ["inr", "rupees", "rupee", "rs", "₹"],
+  INR: ["inr", "rupees", "rupee", "₹"],
   CHF: ["chf", "swiss francs", "francs", "franc"],
   OMR: ["omr"],
   BHD: ["bhd"],

@@ -1,5 +1,5 @@
 import { comparable } from "./text.js";
-import { AMENITY_SYNONYMS, FURNISHING_PHRASES, MARKET_PHRASES, PURPOSE_MISSPELLINGS, PURPOSE_PHRASES, RENT_PERIOD_PHRASES, SEGMENT_PHRASES, STATUS_PHRASES, TYPE_SYNONYMS } from "./rules.js";
+import { AMENITY_SYNONYMS, DEVELOPER_ALIASES, DEVELOPER_NAME_SUFFIXES, DEVELOPER_NAMES_READ_LATE, DEVELOPER_SHORT_NAME_EXCEPTIONS, FURNISHING_PHRASES, MARKET_PHRASES, PURPOSE_MISSPELLINGS, PURPOSE_PHRASES, RENT_PERIOD_PHRASES, SEGMENT_PHRASES, STATUS_PHRASES, TYPE_SYNONYMS } from "./rules.js";
 
 /** "villa" ⇄ "villas", "duplex" ⇄ "duplexes", on the last word of a phrase. */
 export function numberForms(phrase) {
@@ -31,13 +31,46 @@ function unofferedPhrases(pairs) {
 }
 const labelsOf = (options = []) => new Map(options.map((option) => [option.value, option.label]));
 
+/** A developer's name without its company word: "Emaar Properties" → "emaar", "Sobha Realty" → "sobha". */
+function shortDeveloperName(name) {
+  let short = comparable(name);
+  for (const suffix of DEVELOPER_NAME_SUFFIXES) short = short.replace(new RegExp(`\\s+${suffix}$`), "");
+  return short;
+}
+
+/**
+ * Developer name → slug, longest first: full name, slug, short name and aliases. A short name two
+ * developers share ("emaar" for Emaar Properties and Emaar Misr) goes to the one whose full name
+ * it is closest to, the shorter full name.
+ */
+function developerPhrases(developers) {
+  const phrases = new Map();
+  // `early`: a full name of two words or more, read before places ("Sobha Realty", "Qatari Diar"),
+  // unless the name is itself a place or plain phrase ("Dubai Properties").
+  const add = (phrase, developer, { early = false } = {}) => {
+    const current = phrases.get(phrase);
+    const first = early && phrase.includes(" ") && !DEVELOPER_NAMES_READ_LATE.has(phrase);
+    if (!current || developer.label.length < current.label.length) phrases.set(phrase, { ...developer, early: first || current?.early || false });
+  };
+  for (const developer of developers) {
+    add(comparable(developer.label), developer, { early: true });
+    add(comparable(developer.value), developer);
+    const short = shortDeveloperName(developer.label);
+    if (short && !DEVELOPER_SHORT_NAME_EXCEPTIONS.has(short)) add(short, developer);
+    for (const alias of DEVELOPER_ALIASES[developer.value] || []) add(alias, developer);
+  }
+  return [...phrases]
+    .map(([phrase, developer]) => ({ phrase, value: developer.value, label: developer.label, early: developer.early }))
+    .sort((a, b) => b.phrase.split(" ").length - a.phrase.split(" ").length || b.phrase.length - a.phrase.length);
+}
+
 /**
  * What the reader may understand, built from the API's own option lists (owner rule: options come
  * from the backend). Pure, so tests can pass a fixed catalogue.
  *
  * `propertyTypes`: [{ value, label, segment }]; the others (amenities too): [{ value, label }].
  */
-export function buildVocabulary({ propertyTypes = [], completionStatuses = [], markets = [], rentPeriods = [], segments = [], amenities = [], furnishings = [] } = {}) {
+export function buildVocabulary({ propertyTypes = [], completionStatuses = [], markets = [], rentPeriods = [], segments = [], amenities = [], furnishings = [], developers = [] } = {}) {
   const types = new Map(propertyTypes.map((type) => [type.value, type]));
   const typePhrases = new Map();
   const addType = (phrase, value) => {
@@ -75,6 +108,7 @@ export function buildVocabulary({ propertyTypes = [], completionStatuses = [], m
     markets: phraseIndex(MARKET_PHRASES, valuesOf(markets)),
     rentPeriods: phraseIndex(RENT_PERIOD_PHRASES, valuesOf(rentPeriods)),
     furnishings: phraseIndex(FURNISHING_PHRASES, valuesOf(furnishings)),
+    developers: developerPhrases(developers),
     // Words the reader knows for a status, market or rent period nothing is listed under right now
     // ("monthly" with only yearly rentals): kept as search words, never looked up as a place.
     unoffered: unofferedPhrases([
@@ -107,7 +141,7 @@ export function loadVocabulary() {
   const promise = (async () => {
     const { filterOptions } = await import("../../public/options.repository.js");
     const options = (key, extra = {}) => filterOptions("real-estate", key, { limit: 500, ...extra });
-    const [propertyTypes, completionStatuses, markets, rentPeriods, segments, amenities, furnishings] = await Promise.all([
+    const [propertyTypes, completionStatuses, markets, rentPeriods, segments, amenities, furnishings, developers] = await Promise.all([
       options("propertyType", { all: true }),
       options("completionStatus"),
       options("market"),
@@ -115,8 +149,13 @@ export function loadVocabulary() {
       options("propertySegment"),
       options("amenities"),
       options("furnishing"),
+      // Developers with developments, as the New Launch developer menu offers them.
+      import("../../projects/projects.repository.js").then(({ projectFilterOptions }) => projectFilterOptions("developer", { limit: 500 })),
     ]);
-    return buildVocabulary({ propertyTypes, completionStatuses, markets, rentPeriods, segments, amenities, furnishings });
+    return buildVocabulary({
+      propertyTypes, completionStatuses, markets, rentPeriods, segments, amenities, furnishings,
+      developers: developers.filter((developer) => Number(developer.count) > 0),
+    });
   })();
   cached = { at: Date.now(), promise };
   promise.catch(() => {

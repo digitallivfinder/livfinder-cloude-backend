@@ -30,10 +30,12 @@ const isYear = (value) => value >= 1900 && value <= latestYear();
 const brandTypos = (word) => (word.length >= 6 ? 2 : typoAllowance(word));
 
 /** Words a brand name ends in that people leave out ("Airbus Helicopters" → "airbus"). */
-const BRAND_SUFFIXES = ["yachts", "yacht", "helicopters", "helicopter", "aircraft", "corporate jets", "business jets", "jets", "watches"];
+const BRAND_SUFFIXES = ["yachts", "yacht", "yachting", "helicopters", "helicopter", "aircraft", "corporate jets", "business jets", "jets", "watches", "original"];
 
 const COMMON = {
   year: true,
+  // Words around a search that no filter holds, in every asset marketplace ("for sale", "low mileage").
+  fillers: ["sale", "buy", "purchase", "low", "mileage", "model", "year"],
   seller: {
     company: ["from a dealer", "dealership", "dealers", "dealer", "showroom", "brokerage", "brokers", "broker"],
     individual: ["private seller", "private owner", "private sale", "by owner", "from owner", "owner", "private"],
@@ -51,12 +53,14 @@ export const ASSET_CONFIGS = {
       // Misspellings further from the name than typo matching reaches, seen in real searches.
       ferrari: ["farafi", "ferary", "farary"],
       "mercedes-benz": ["mercedes", "merc", "benz", "mercedes benz"],
+      "mercedes-amg": ["amg", "merc amg", "mercedes amg"],
+      mclaren: ["mc laren"],
+      jaguar: ["jag", "jags"],
       "rolls-royce": ["rolls", "rolls royce"],
       lamborghini: ["lambo"],
       volkswagen: ["vw"],
       "land-rover": ["landrover", "land rover"],
       "range-rover": ["rangerover", "range rover"],
-      "mercedes-amg": ["amg"],
       "aston-martin": ["aston", "aston martin"],
       chevrolet: ["chevy"],
       "alfa-romeo": ["alfa", "alfa romeo"],
@@ -70,11 +74,12 @@ export const ASSET_CONFIGS = {
         "luxury-suvs": ["suv", "4x4"],
         "luxury-sedans": ["sedan", "saloon"],
         coupes: ["coupe"],
-        convertibles: ["cabriolet", "cabrio", "roadster"],
+        convertibles: ["cabriolet", "cabrio", "roadster", "drop top", "droptop"],
         "classic-cars": ["classic", "vintage"],
         electric: ["ev", "electric car"],
         "grand-tourers": ["gt", "grand tourer"],
         "off-road": ["offroad", "off road"],
+        supercars: ["sports car", "sport car"],
       },
       // Only these say "car" on their own; "electric" or "classic" could be anything.
       telling: ["supercars", "hypercars"],
@@ -88,12 +93,41 @@ export const ASSET_CONFIGS = {
       newValue: "new",
     },
     measures: ["mileage"],
+    // Nicknames and short forms, read as the catalogue's own words before anything else.
+    rewrites: {
+      "g wagon": "g class", gwagon: "g class", "g wagen": "g class", gwagen: "g class", g63: "g class", "g 63": "g class", g500: "g class",
+      "gt3 rs": "911 gt3 rs", "gt3rs": "911 gt3 rs", "turbo s": "911 turbo s", rs6: "rs6 avant", "zero km": "0 km", "zero kms": "0 km",
+      "s680": "maybach s680", "sf 90": "sf90", "dbx 707": "dbx707",
+    },
+    fillers: ["gcc", "spec", "specs", "km", "kms", "miles"],
+    // The cars' own options, each matched against its option list from the API. Interior first,
+    // so "tan interior" is never read as the outside colour.
+    options: {
+      interiorColor: {
+        black: ["black interior", "black leather"], tan: ["tan interior", "tan leather", "cognac interior"], brown: ["brown interior", "brown leather"],
+        red: ["red interior", "red leather"], beige: ["beige interior", "cream interior", "beige leather"], grey: ["grey interior", "gray interior"],
+      },
+      exteriorColor: {
+        black: ["matte black", "black"], white: ["pearl white", "white"], silver: ["silver"], grey: ["nardo grey", "grey", "gray"], blue: ["blue"],
+        red: ["rosso corsa", "rosso", "red"], green: ["british racing green", "green"], yellow: ["giallo", "yellow"], gold: ["gold"],
+      },
+      fuelType: {
+        petrol: ["petrol", "gasoline"], diesel: ["diesel"], plug_in_hybrid: ["plug in hybrid", "phev"], hybrid: ["hybrid"], hydrogen: ["hydrogen"],
+      },
+      transmission: {
+        automatic: ["automatic", "auto"], manual: ["manual", "stick shift", "stick"], dual_clutch: ["dual clutch", "dct", "pdk"],
+        semi_automatic: ["semi automatic"], cvt: ["cvt"],
+      },
+    },
     nouns: ["car", "cars", "supercar", "supercars", "hypercar", "vehicle", "automobile"],
   },
   yachts: {
     brandKey: "builder",
     modelKey: "yachtModel",
-    brandSynonyms: { lurssen: ["lurssen", "luerssen"], "perini-navi": ["perini"] },
+    brandSynonyms: {
+      lurssen: ["lurssen", "luerssen"], "perini-navi": ["perini"], sanlorenzo: ["san lorenzo"], "gulf-craft": ["gulfcraft"], "nautor-swan": ["swan"],
+      "damen-yachting": ["damen"],
+    },
     type: {
       source: "fixed",
       options: YACHT_TYPE_OPTIONS,
@@ -101,17 +135,20 @@ export const ASSET_CONFIGS = {
         superyacht: ["super yacht", "superyachts", "superyacht", "mega yacht", "megayacht", "megayachts"],
         sailing_yacht: ["sailing yacht", "sailing yachts", "sail boat", "sailboat", "sailing"],
         catamaran: ["catamarans", "catamaran"],
-        motor_yacht: ["motor yacht", "motor yachts", "motoryacht", "motor boat", "motorboat", "power boat", "motor"],
+        motor_yacht: ["motor yacht", "motor yachts", "motoryacht", "motor boat", "motorboat", "power boat", "speedboat", "speed boat", "motor"],
       },
       telling: ["superyacht", "sailing_yacht", "catamaran", "motor_yacht"],
     },
     measures: ["length", "cabins"],
+    fillers: ["power"],
     nouns: ["yacht", "yachts", "boat", "boats", "vessel"],
   },
   jets: {
     brandKey: "manufacturer",
     modelKey: "aircraftModel",
     brandSynonyms: { "dassault-falcon": ["dassault", "falcon"] },
+    // "citation" names Cessna's models, so the brand is said for it and the word stays for the model.
+    rewrites: { citation: "cessna citation", hondajet: "honda aircraft hondajet", "honda jet": "honda aircraft hondajet", pc24: "pc-24", pc12: "pc-12", "falcon 2000": "falcon 2000lxs", g650: "g650er", "phenom 300": "phenom 300e" },
     type: {
       source: "fixed",
       options: aircraftSizeOptions("jets"),
@@ -130,7 +167,11 @@ export const ASSET_CONFIGS = {
   helicopters: {
     brandKey: "manufacturer",
     modelKey: "helicopterModel",
-    brandSynonyms: {},
+    brandSynonyms: {
+      "airbus-helicopters": ["eurocopter", "airbus"], "leonardo-helicopters": ["agustawestland", "agusta westland", "agusta", "augusta", "leonardo"],
+      sikorsky: ["sikorski"], "robinson-helicopter": ["robinson"],
+    },
+    rewrites: { h130: "ach130", ec130: "ach130", h145: "ach145", ec145: "ach145", h160: "ach160", s76: "s-76d", "s 76": "s-76d", "s-76": "s-76d" },
     type: {
       source: "fixed",
       options: aircraftSizeOptions("helicopters"),
@@ -145,12 +186,24 @@ export const ASSET_CONFIGS = {
     brandKey: "brand",
     modelKey: "watchModel",
     brandSynonyms: {
-      "patek-philippe": ["patek"],
-      "audemars-piguet": ["audemars", "ap"],
+      "patek-philippe": ["patek", "patek phillipe", "patek philipe"],
       "jaeger-lecoultre": ["jaeger", "jlc", "jaeger lecoultre"],
-      "vacheron-constantin": ["vacheron"],
       "a-lange-sohne": ["lange", "a lange", "lange sohne", "a lange sohne"],
       "iwc-schaffhausen": ["iwc"],
+      "audemars-piguet": ["audemars", "ap", "audemar piguet", "audemars piquet"],
+      "vacheron-constantin": ["vacheron", "vc"],
+      "fp-journe": ["journe", "fp journe", "f p journe"],
+      "mb-and-f": ["mb f", "mbf", "mb and f", "mb & f"],
+      "tag-heuer": ["tag", "tag heuer", "tagheuer"],
+      "glashutte-original": ["glashutte", "glashütte", "glashutte original"],
+      "h-moser-cie": ["moser", "h moser", "moser cie", "moser and cie"],
+      "parmigiani-fleurier": ["parmigiani"],
+      bvlgari: ["bulgari"],
+    },
+    rewrites: {
+      yachtmaster: "yacht master", "yacht master": "yacht master", portuguese: "portugieser", rm011: "rm 011", rm035: "rm 035",
+      pepsi: "gmt master ii", batman: "gmt master ii", "gmt master": "gmt master ii", president: "day date", moonwatch: "speedmaster",
+      sub: "submariner", daydate: "day date", skydweller: "sky dweller", "mb f": "mbf",
     },
     condition: {
       optionKey: "condition",
@@ -169,7 +222,7 @@ export const ASSET_CONFIGS = {
         rose_gold: ["rose gold", "pink gold", "red gold", "everose"],
         white_gold: ["white gold"],
         yellow_gold: ["yellow gold", "gold"],
-        steel: ["stainless steel", "steel"],
+        steel: ["stainless steel", "steel", "ss"],
         platinum: ["platinum"],
         titanium: ["titanium"],
         ceramic: ["ceramic"],
@@ -216,7 +269,7 @@ const measurePatterns = (unit) => ({
   max: new RegExp(`${B}${LESS}\\s*${NUMBER}\\s*${unit}${E}`, "gu"),
   min: new RegExp(`${B}${MORE}\\s*${NUMBER}\\s*${unit}${E}`, "gu"),
   plus: new RegExp(`${B}${NUMBER}\\s*\\+\\s*${unit}${E}`, "gu"),
-  range: new RegExp(`${B}(?<a>\\d+(?:[.,]\\d+)*)\\s*(?:-|to)\\s*${NUMBER}\\s*${unit}${E}`, "gu"),
+  range: new RegExp(`${B}(?<a>\\d+(?:[.,]\\d+)*)\\s*(?<ak>k)?\\s*(?:-|to)\\s*${NUMBER}\\s*${unit}${E}`, "gu"),
   bare: new RegExp(`${B}${NUMBER}\\s*${unit}${E}`, "gu"),
 });
 const MEASURE_PATTERNS = Object.fromEntries(Object.entries(MEASURES).map(([key, measure]) => [key, measurePatterns(measure.unit)]));
@@ -228,6 +281,21 @@ const YEAR_PATTERNS = {
   exact: new RegExp(`${B}(?<a>${YEAR})${E}`, "gu"),
 };
 const NEW_PATTERN = new RegExp(`${B}(?:brand\\s+new|new)${E}(?!\\s+(?:${NEW_PLACE_WORDS.map(phrasePattern).join("|")})${E})`, "gu");
+
+/**
+ * Replaces the nickname `from` with the catalogue's words `to`, unless the words around it already
+ * say so: "turbo s" after "911", or "gmt master" before "ii".
+ */
+function rewrite(text, from, to) {
+  return text.replace(new RegExp(`${B}${phrasePattern(from)}${E}`, "gu"), (match, offset, whole) => {
+    const at = to.indexOf(from);
+    const before = at > 0 ? to.slice(0, at).trim() : "";
+    const after = at >= 0 ? to.slice(at + from.length).trim() : "";
+    if (before && whole.slice(0, offset).trimEnd().endsWith(before)) return match;
+    if (after && whole.slice(offset + match.length).trimStart().startsWith(after)) return match;
+    return to;
+  });
+}
 
 const numberOf = (groups, key = "n") => {
   const base = Number(String(groups[key]).replace(/,/g, ""));
@@ -275,6 +343,12 @@ export function buildAssetVocabulary(category, { brands = [], types = [], seller
   const ownOptions = Object.fromEntries(
     Object.entries(config.options || {}).map(([key, table]) => [key, { phrases: offeredPhrases(table, options[key]), labels: labelsOf(options[key]) }])
   );
+  // Option words nothing is listed under yet ("diesel" with only petrol cars): kept as search
+  // words, never looked up as a place ("manual" is also a town).
+  const offeredValues = (key) => new Set((options[key] || []).map((option) => option.value));
+  const unoffered = Object.entries(config.options || {})
+    .flatMap(([key, table]) => Object.entries(table).filter(([value]) => !offeredValues(key).has(value)).flatMap(([, phrases]) => phrases))
+    .sort((a, b) => b.length - a.length);
   return {
     category,
     config,
@@ -287,6 +361,7 @@ export function buildAssetVocabulary(category, { brands = [], types = [], seller
     sellers: offeredPhrases(COMMON.seller, sellers),
     nouns: config.nouns.map((noun) => ({ phrase: noun, value: true })).sort((a, b) => b.phrase.length - a.phrase.length),
     options: ownOptions,
+    unoffered,
     labels: { condition: labelsOf(conditionOptions), seller: labelsOf(sellers) },
   };
 }
@@ -295,6 +370,7 @@ export function buildAssetVocabulary(category, { brands = [], types = [], seller
 export function parseAssetQuery(input, vocabulary) {
   const { config } = vocabulary;
   let text = normalizeText(input);
+  for (const [from, to] of Object.entries(config.rewrites || {})) text = rewrite(text, from, to);
   const measures = {};
   const year = { min: null, max: null };
 
@@ -306,7 +382,7 @@ export function parseAssetQuery(input, vocabulary) {
     const convert = (raw, unit) => (raw === null ? null : Math.round(measure.convert ? measure.convert(raw, unit) : raw));
     text = take(text, patterns.range, (groups) => {
       if (value.min !== null || value.max !== null) return false;
-      const a = convert(numberOf(groups, "a") * (groups.k ? 1000 : 1), groups.unit);
+      const a = convert(numberOf(groups, "a") * (groups.ak || groups.k ? 1000 : 1), groups.unit);
       const b = convert(numberOf(groups), groups.unit);
       value.min = Math.min(a, b);
       value.max = Math.max(a, b);
@@ -362,6 +438,12 @@ export function parseAssetQuery(input, vocabulary) {
     text = found.text;
     own[key] = found.value;
   }
+  const keywordParts = [];
+  for (const phrase of vocabulary.unoffered || []) {
+    text = take(text, new RegExp(`${B}${phrasePattern(phrase)}${E}`, "gu"), (_, match) => {
+      keywordParts.push(match.trim());
+    });
+  }
   const seller = takePhrases(text, vocabulary.sellers);
   const condition = takePhrases(seller.text, vocabulary.conditions);
   text = condition.text;
@@ -381,7 +463,7 @@ export function parseAssetQuery(input, vocabulary) {
   const nouns = takePhrases(type.text, vocabulary.nouns);
 
   const segments = segmentsOf(nouns.text)
-    .map((tokens) => tokens.filter((token) => !STOP_WORDS.has(token) && !(config.fillers || []).includes(token) && /[\p{L}\p{N}]/u.test(token)))
+    .map((tokens) => tokens.filter((token) => !STOP_WORDS.has(token) && !COMMON.fillers.includes(token) && !(config.fillers || []).includes(token) && /[\p{L}\p{N}]/u.test(token)))
     .filter((tokens) => tokens.length);
 
   return {
@@ -398,6 +480,7 @@ export function parseAssetQuery(input, vocabulary) {
     priceMin: prices.priceMin,
     priceMax: prices.priceMax,
     priceCurrency: prices.priceCurrency,
+    keywordParts,
     segments,
   };
 }
@@ -414,14 +497,19 @@ export function parseAssetQuery(input, vocabulary) {
 function modelWords(typed, label, brandLabel) {
   const brandWords = new Set(brandLabel ? comparable(brandLabel).split(" ") : []);
   const all = comparable(label).split(" ");
-  return brandWords.size && brandWords.has(all[0]) && !typed.includes(all[0]) ? all.filter((word, i) => i > 0 || !brandWords.has(word)) : all;
+  if (!brandWords.size || !brandWords.has(all[0]) || typed.includes(all[0])) return all;
+  // "Range Rover SV" by Range Rover answers "sv": every leading word of the brand's name goes.
+  let start = 0;
+  while (start < all.length - 1 && brandWords.has(all[start])) start += 1;
+  return all.slice(start);
 }
 
 export function modelMatches(phrase, label, brandLabel = null, { typos = true } = {}) {
   const typed = comparable(phrase).split(" ");
   const words = modelWords(typed, label, brandLabel);
   if (typed.length > words.length) return false;
-  return typed.every((word, i) => words[i].startsWith(word) || (typos && word.length >= 4 && editDistance(word, words[i]) <= typoAllowance(word)));
+  // A word with digits is a model number: "h145" is never a typo of "h175".
+  return typed.every((word, i) => words[i].startsWith(word) || (typos && word.length >= 4 && !/\d/.test(word) && editDistance(word, words[i]) <= typoAllowance(word)));
 }
 
 /**
@@ -510,7 +598,7 @@ export async function understandAssetQuery(text, { vocabulary, findLocations = n
     priceMax: parsed.priceMax,
     priceCurrency: parsed.priceCurrency,
     location: place.location,
-    keyword: place.leftovers.join(" ").trim() || null,
+    keyword: [...parsed.keywordParts, ...place.leftovers].join(" ").trim() || null,
   };
   // Cars' filters call them make and body type.
   if (vocabulary.category === "cars") Object.assign(understood, { make: understood.brand, bodyType: understood.type });
