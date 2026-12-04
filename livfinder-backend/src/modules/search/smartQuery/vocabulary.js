@@ -1,5 +1,5 @@
 import { comparable } from "./text.js";
-import { AMENITY_SYNONYMS, MARKET_PHRASES, PURPOSE_MISSPELLINGS, PURPOSE_PHRASES, RENT_PERIOD_PHRASES, SEGMENT_PHRASES, STATUS_PHRASES, TYPE_SYNONYMS } from "./rules.js";
+import { AMENITY_SYNONYMS, FURNISHING_PHRASES, MARKET_PHRASES, PURPOSE_MISSPELLINGS, PURPOSE_PHRASES, RENT_PERIOD_PHRASES, SEGMENT_PHRASES, STATUS_PHRASES, TYPE_SYNONYMS } from "./rules.js";
 
 /** "villa" ⇄ "villas", "duplex" ⇄ "duplexes", on the last word of a phrase. */
 export function numberForms(phrase) {
@@ -37,7 +37,7 @@ const labelsOf = (options = []) => new Map(options.map((option) => [option.value
  *
  * `propertyTypes`: [{ value, label, segment }]; the others (amenities too): [{ value, label }].
  */
-export function buildVocabulary({ propertyTypes = [], completionStatuses = [], markets = [], rentPeriods = [], segments = [], amenities = [] } = {}) {
+export function buildVocabulary({ propertyTypes = [], completionStatuses = [], markets = [], rentPeriods = [], segments = [], amenities = [], furnishings = [] } = {}) {
   const types = new Map(propertyTypes.map((type) => [type.value, type]));
   const typePhrases = new Map();
   const addType = (phrase, value) => {
@@ -74,12 +74,14 @@ export function buildVocabulary({ propertyTypes = [], completionStatuses = [], m
     statuses: phraseIndex(STATUS_PHRASES, valuesOf(completionStatuses)),
     markets: phraseIndex(MARKET_PHRASES, valuesOf(markets)),
     rentPeriods: phraseIndex(RENT_PERIOD_PHRASES, valuesOf(rentPeriods)),
+    furnishings: phraseIndex(FURNISHING_PHRASES, valuesOf(furnishings)),
     // Words the reader knows for a status, market or rent period nothing is listed under right now
     // ("monthly" with only yearly rentals): kept as search words, never looked up as a place.
     unoffered: unofferedPhrases([
       [STATUS_PHRASES, valuesOf(completionStatuses)],
       [MARKET_PHRASES, valuesOf(markets)],
       [RENT_PERIOD_PHRASES, valuesOf(rentPeriods)],
+      [FURNISHING_PHRASES, valuesOf(furnishings)],
     ]),
     // The segment list can come back short (only the segments in use), so the types' own segments count too.
     segments: phraseIndex(SEGMENT_PHRASES, new Set([...valuesOf(segments), ...propertyTypes.map((type) => type.segment).filter((segment) => segment && segment !== "both")])),
@@ -88,6 +90,7 @@ export function buildVocabulary({ propertyTypes = [], completionStatuses = [], m
       completionStatus: labelsOf(completionStatuses),
       market: labelsOf(markets),
       rentPeriod: labelsOf(rentPeriods),
+      furnishing: labelsOf(furnishings),
     },
   };
 }
@@ -104,15 +107,16 @@ export function loadVocabulary() {
   const promise = (async () => {
     const { filterOptions } = await import("../../public/options.repository.js");
     const options = (key, extra = {}) => filterOptions("real-estate", key, { limit: 500, ...extra });
-    const [propertyTypes, completionStatuses, markets, rentPeriods, segments, amenities] = await Promise.all([
+    const [propertyTypes, completionStatuses, markets, rentPeriods, segments, amenities, furnishings] = await Promise.all([
       options("propertyType", { all: true }),
       options("completionStatus"),
       options("market"),
       options("rentPeriod"),
       options("propertySegment"),
       options("amenities"),
+      options("furnishing"),
     ]);
-    return buildVocabulary({ propertyTypes, completionStatuses, markets, rentPeriods, segments, amenities });
+    return buildVocabulary({ propertyTypes, completionStatuses, markets, rentPeriods, segments, amenities, furnishings });
   })();
   cached = { at: Date.now(), promise };
   promise.catch(() => {

@@ -15,6 +15,8 @@ import { comparable, compactAmount, normalizeText } from "./text.js";
 const LONGEST_PLACE = 4;
 const MAX_LOOKUPS = 12;
 
+const LAND_TYPES = new Set(["land", "farms"]);
+
 /** "Dubai" names a city and an emirate: the city is what people mean. */
 const LEVEL_RANK = { city: 0, community: 1, subcommunity: 2, state: 3, country: 4 };
 
@@ -104,6 +106,14 @@ export async function findPlace(segments, findLocations, { country, markets = nu
   return { location, alternatives, leftovers };
 }
 
+function bathsLabel(values) {
+  if (!values.length) return null;
+  const numbers = values.map((value) => parseInt(value, 10));
+  const plus = values[values.length - 1] === "8+" && values.length > 1 && numbers.every((n, i) => i === 0 || n === numbers[i - 1] + 1);
+  if (plus) return `${numbers[0]}+ baths`;
+  return `${values.join(", ")} ${values.length === 1 && values[0] === "1" ? "bath" : "baths"}`;
+}
+
 function bedsLabel(values) {
   if (!values.length) return null;
   const studio = values.includes("0");
@@ -116,6 +126,15 @@ function bedsLabel(values) {
     else rooms = `${counts.join(", ")} ${counts.length === 1 && counts[0] === "1" ? "bed" : "beds"}`;
   }
   return [studio ? "Studio" : null, rooms || null].filter(Boolean).join(", ");
+}
+
+/** "From 2,000 sqft", "1,000 – 2,000 sqft": sizes are read and shown in sqft. */
+function areaLabel({ areaMin, areaMax }) {
+  const sqft = (value) => `${Number(value).toLocaleString("en-US")} sqft`;
+  if (areaMin !== null && areaMax !== null) return `${Number(areaMin).toLocaleString("en-US")} – ${sqft(areaMax)}`;
+  if (areaMax !== null) return `Up to ${sqft(areaMax)}`;
+  if (areaMin !== null) return `From ${sqft(areaMin)}`;
+  return null;
 }
 
 export function priceLabel({ priceMin, priceMax, priceCurrency }) {
@@ -136,6 +155,9 @@ function chipsFor(understood, vocabulary) {
     ["propertySegment", understood.propertySegment && understood.propertySegmentTyped ? (understood.propertySegment === "commercial" ? "Commercial" : "Residential") : null],
     ["propertyType", understood.propertyType?.label || null],
     ["bedrooms", bedsLabel(understood.bedrooms)],
+    ["bathrooms", bathsLabel(understood.bathrooms)],
+    ["furnishing", understood.furnishing ? vocabulary.labels.furnishing?.get(understood.furnishing) || understood.furnishing : null],
+    ["area", areaLabel(understood)],
     ["amenities", understood.amenities.map((value) => vocabulary.labels.amenities?.get(value) || value).join(", ") || null],
     ["location", understood.location?.label || understood.location?.name || null],
     ["price", priceLabel(understood)],
@@ -170,6 +192,11 @@ export async function understandQuery(text, { vocabulary, findLocations = null, 
     // Property Finder has no amenities for commercial property (0083), as in the filters.
     amenities: (typeSegment || parsed.propertySegment) === "commercial" ? [] : parsed.amenities,
     bedrooms: parsed.bedrooms,
+    bathrooms: parsed.bathrooms,
+    furnishing: parsed.furnishing,
+    // Land and farms are measured by plot, which the built-up area filter does not cover.
+    areaMin: LAND_TYPES.has(type?.value) ? null : parsed.areaMin,
+    areaMax: LAND_TYPES.has(type?.value) ? null : parsed.areaMax,
     priceMin: parsed.priceMin,
     priceMax: parsed.priceMax,
     priceCurrency: parsed.priceCurrency,

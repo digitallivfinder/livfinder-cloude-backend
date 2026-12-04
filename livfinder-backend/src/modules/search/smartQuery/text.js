@@ -23,6 +23,9 @@ export function normalizeText(value) {
     .replace(/(\p{L})-(?=\p{L})/gu, "$1 ")
     // "3-bed", "4-door": a number joined to a word is the number and the word.
     .replace(/(\p{N})-(?=\p{L})/gu, "$1 ")
+    // "3bedvilla", "2brapartment": a bedroom count glued to the next word ("3 beds" stays whole).
+    .replace(/(\p{N}\s*)(bedrooms|bedroom|beds|bed|bhk|br)(\p{L}+)/gu, (match, number, word, rest) =>
+      /^(?:bedrooms?|bedroomed|beds?|brs?|bhk)$/.test(word + rest) ? match : `${number}${word} ${rest}`)
     .replace(/[^\p{L}\p{M}\p{N}.,\-+$€£\s]/gu, " ")
     .replace(/\s+/g, " ")
     .trim();

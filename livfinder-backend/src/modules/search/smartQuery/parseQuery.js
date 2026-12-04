@@ -27,16 +27,36 @@ const NUM = "\\d+(?:[.,]\\d+)*";
 const amount = (p) =>
   `(?:(?<${p}c>${CURRENCY})\\s*)?(?<${p}n>${NUM})\\s*(?<${p}u>${UNIT})?${E}(?:\\s*(?<${p}d>${CURRENCY})${E})?`;
 
-const AREA_UNIT = "(?:sq\\s*\\.?\\s*f(?:ee)?t|sqft|square\\s+f(?:ee|oo)t|sq\\s*m|sqm|square\\s+met(?:er|re)s?|m2|ft2)";
+/** Size units, by what one of them is in square feet (the area filter's unit). */
+const AREA_UNITS = [
+  ["(?:sq\\s*\\.?\\s*f(?:ee)?t|sqft|sq\\s*fts?|square\\s+f(?:ee|oo)t|ft2|sf)", 1],
+  ["(?:sq\\s*\\.?\\s*m(?:trs?|eters?|etres?)?|sqm|square\\s+met(?:er|re)s?|m2)", 10.7639104],
+  ["(?:acres?)", 43560],
+  ["(?:hectares?|ha)", 107639.104],
+];
+const AREA_UNIT = `(?:${AREA_UNITS.map(([pattern]) => pattern).join("|")})`;
+const AREA_AMOUNT = (p) => `(?<${p}n>\\d+(?:[.,]\\d+)*)\\s*(?<${p}u>${AREA_UNIT})${E}`;
 // "bed rooms" as two words and "deb" (a swapped "bed") came from real searches (2026-12-03).
 const BED_WORD = "(?:bed\\s+rooms?|bedrooms?|bedroomed|beds?|deb|bdrms?|bdr|bds?|brs?|bhk|b\\s?r)";
 const BED_NUM = `(?:\\d{1,2}|${Object.keys(NUMBER_WORDS).join("|")})`;
+const BATH_WORD = "(?:(?:full\\s+)?(?:bath\\s+rooms?|bathrooms?|baths?)|bthrms?|bth|ba)";
+// "2.5 baths": the half bath is not a filter, so it reads as 2.
+const BATH_NUM = `${BED_NUM}(?:[.,]5)?`;
 
 const PATTERNS = {
-  area: new RegExp(`${B}${NUM}\\s*${AREA_UNIT}${E}`, "gu"),
+  areaRange: new RegExp(`${B}(?:between\\s+)?(?<an>\\d+(?:[.,]\\d+)*)\\s*(?<au>${AREA_UNIT})?\\s*(?:-|to|and)\\s*${AREA_AMOUNT("b")}`, "gu"),
+  areaMax: new RegExp(`${B}(?:under|below|less\\s+than|smaller\\s+than|max|maximum|up\\s*to)\\s*${AREA_AMOUNT("a")}`, "gu"),
+  areaMin: new RegExp(`${B}(?:over|above|more\\s+than|bigger\\s+than|larger\\s+than|min|minimum|from|at\\s+least)?\\s*${AREA_AMOUNT("a")}`, "gu"),
+  // Portugal's T3, Turkey's 3+1 (bedrooms + living room), France's 4 pièces (rooms: one is the living room).
+  bedT: new RegExp(`${B}t(?<a>\\d)${E}`, "gu"),
+  bedPlusOne: new RegExp(`${B}(?<a>\\d)\\s*\\+\\s*1${E}`, "gu"),
+  bedPieces: new RegExp(`${B}(?<a>\\d)\\s*(?:pi[eè]ces?|pcs)${E}`, "gu"),
   bedRange: new RegExp(`${B}(?<a>${BED_NUM})\\s*(?:-|to|or)\\s*(?<b>${BED_NUM})\\s*${BED_WORD}${E}`, "gu"),
   bedPlus: new RegExp(`${B}(?:(?<a>${BED_NUM})\\s*\\+|(?:at\\s+least|min|minimum)\\s+(?<b>${BED_NUM}))\\s*${BED_WORD}${E}`, "gu"),
   bed: new RegExp(`${B}(?<a>${BED_NUM})\\s*${BED_WORD}${E}`, "gu"),
+  bathRange: new RegExp(`${B}(?<a>${BATH_NUM})\\s*(?:-|to|or)\\s*(?<b>${BATH_NUM})\\s*${BATH_WORD}${E}`, "gu"),
+  bathPlus: new RegExp(`${B}(?:(?<a>${BATH_NUM})\\s*\\+|(?:at\\s+least|min|minimum)\\s+(?<b>${BATH_NUM}))\\s*${BATH_WORD}${E}`, "gu"),
+  bath: new RegExp(`${B}(?<a>${BATH_NUM})\\s*${BATH_WORD}${E}`, "gu"),
   studio: new RegExp(`${B}studios?${E}`, "gu"),
   priceBetween: new RegExp(`${B}between\\s+${amount("a")}\\s*(?:and|-|to)\\s*${amount("b")}`, "gu"),
   priceRange: new RegExp(`${B}(?:from\\s+)?${amount("a")}\\s*(?:-|to)\\s*${amount("b")}`, "gu"),
@@ -63,7 +83,8 @@ function readAmount(groups, p, inheritedUnit = null) {
   if (!Number.isFinite(base)) return null;
   return {
     value: Math.round(base * (unit ? AMOUNT_UNITS[unit.replace(/\s+/g, "")] || 1 : 1)),
-    currency: currencyWord ? CURRENCY_CODES.get(currencyWord.replace(/\s+/g, " ")) || null : null,
+    // Lakh and crore are Indian amounts: rupees unless another currency is typed.
+    currency: currencyWord ? CURRENCY_CODES.get(currencyWord.replace(/\s+/g, " ")) || null : INDIAN_UNITS.has(unit) ? "INR" : null,
     stated: Boolean(unit || currencyWord),
   };
 }
@@ -74,7 +95,17 @@ function readAmount(groups, p, inheritedUnit = null) {
  */
 const isPrice = (amount, { minimum = 10000 } = {}) => Boolean(amount) && amount.value > 0 && (amount.stated || amount.value >= minimum);
 
-const bedNumber = (text) => (/^\d+$/.test(text) ? Number(text) : NUMBER_WORDS[text]);
+const bedNumber = (text) => (/^\d+([.,]5)?$/.test(text) ? Math.floor(Number(text.replace(",", "."))) : NUMBER_WORDS[text]);
+
+const INDIAN_UNITS = new Set(["lakh", "lakhs", "lac", "lacs", "crore", "crores", "cr"]);
+
+/** A size's groups → square feet. */
+function readArea(groups, p, inheritedUnit = null) {
+  const unit = groups[`${p}u`] || inheritedUnit;
+  const number = readNumber(groups[`${p}n`]);
+  const [, perUnit] = AREA_UNITS.find(([pattern]) => new RegExp(`^${pattern}$`, "u").test(unit)) || [];
+  return Number.isFinite(number) && perUnit ? Math.round(number * perUnit) : null;
+}
 const bedValue = (count) => (count >= 8 ? "8+" : String(count));
 const bedsBetween = (from, to) => {
   const values = [];
@@ -217,21 +248,66 @@ export function takePrices(input) {
 }
 
 /**
+ * "nice" is a filler word ("nice villa") and a city: the city when a place word comes before it
+ * ("in nice", "near nice") or it is all that is left.
+ */
+function isPlaceWord(tokens, index, alone) {
+  return tokens[index] === "nice" && (alone || ["in", "near", "at", "around"].includes(tokens[index - 1]));
+}
+
+/**
  * Reads `input` against `vocabulary` (see buildVocabulary). Returns the filters it states, the
  * word groups left for the place lookup (`segments`), and parts kept as text search as typed
  * (`keywordParts`, e.g. "2000 sqft", which is not a filter here).
  */
 export function parseQuery(input, vocabulary) {
-  let text = normalizeText(input);
+  // "brand new" says nothing a filter can hold, and "new" alone must stay for New York.
+  let text = normalizeText(input).replace(/(?<![\p{L}\p{N}])brand\s+new(?![\p{L}\p{N}])/gu, ` ${BREAK} `);
   const keywordParts = [];
   const bedrooms = new Set();
+  const bathrooms = new Set();
+  const area = { min: null, max: null };
 
-  // Sizes first, so "2000 sqft" is never read as a price.
-  text = take(text, PATTERNS.area, (_, match) => {
-    keywordParts.push(match.trim());
+  // Sizes first, so "2000 sqft" is never read as a price. A size on its own is the smallest wanted.
+  text = take(text, PATTERNS.areaRange, (groups) => {
+    const low = readArea(groups, "a", groups.bu);
+    const high = readArea(groups, "b");
+    if (area.min !== null || area.max !== null || !low || !high) return false;
+    [area.min, area.max] = [Math.min(low, high), Math.max(low, high)];
+    return true;
+  });
+  text = take(text, PATTERNS.areaMax, (groups) => {
+    if (area.max !== null) return false;
+    area.max = readArea(groups, "a");
+    return area.max !== null;
+  });
+  text = take(text, PATTERNS.areaMin, (groups) => {
+    if (area.min !== null) return false;
+    area.min = readArea(groups, "a");
+    return area.min !== null;
   });
 
-  // Bedrooms before prices, so "2-3 beds" is never read as a price range.
+  text = take(text, PATTERNS.bedT, (groups) => {
+    bedrooms.add(bedValue(Number(groups.a)));
+  });
+  text = take(text, PATTERNS.bedPlusOne, (groups) => {
+    bedrooms.add(bedValue(Number(groups.a)));
+  });
+  text = take(text, PATTERNS.bedPieces, (groups) => {
+    if (Number(groups.a) < 1) return false;
+    bedrooms.add(bedValue(Number(groups.a) - 1));
+  });
+
+  // Bathrooms, then bedrooms, before prices, so "2-3 beds" is never read as a price range.
+  text = take(text, PATTERNS.bathRange, (groups) => {
+    bedsBetween(bedNumber(groups.a), bedNumber(groups.b)).forEach((value) => bathrooms.add(value));
+  });
+  text = take(text, PATTERNS.bathPlus, (groups) => {
+    bedsBetween(bedNumber(groups.a ?? groups.b), 8).forEach((value) => bathrooms.add(value));
+  });
+  text = take(text, PATTERNS.bath, (groups) => {
+    bathrooms.add(bedValue(bedNumber(groups.a)));
+  });
   text = take(text, PATTERNS.bedRange, (groups) => {
     bedsBetween(bedNumber(groups.a), bedNumber(groups.b)).forEach((value) => bedrooms.add(value));
   });
@@ -255,7 +331,8 @@ export function parseQuery(input, vocabulary) {
   const exactPurpose = takePhrases(rentPeriod.text, vocabulary.purposes);
   // A misspelt purpose word ("rentel", "purchse"), matched like a misspelt type.
   const purpose = exactPurpose.value ? exactPurpose : takeNamed(exactPurpose.text, vocabulary.purposes.filter(({ phrase }) => !phrase.includes(" ")));
-  const segment = takePhrases(purpose.text, vocabulary.segments);
+  const furnishing = takePhrases(purpose.text, vocabulary.furnishings || []);
+  const segment = takePhrases(furnishing.text, vocabulary.segments);
   const type = takeType(segment.text, vocabulary);
   const amenities = takeAmenities(type.text, vocabulary);
   let rest = amenities.text;
@@ -266,8 +343,10 @@ export function parseQuery(input, vocabulary) {
     });
   }
 
-  const segments = segmentsOf(rest)
-    .map((tokens) => tokens.filter((token) => !STOP_WORDS.has(token) && /[\p{L}\p{N}]/u.test(token)))
+  const words = segmentsOf(rest);
+  const alone = words.flat().every((token) => STOP_WORDS.has(token) || !/[\p{L}\p{N}]/u.test(token));
+  const segments = words
+    .map((tokens) => tokens.filter((token, index) => (!STOP_WORDS.has(token) || isPlaceWord(tokens, index, alone)) && /[\p{L}\p{N}]/u.test(token)))
     .filter((tokens) => tokens.length);
 
   return {
@@ -276,6 +355,10 @@ export function parseQuery(input, vocabulary) {
     propertySegment: segment.value,
     amenities: amenities.values,
     bedrooms: [...bedrooms].sort((a, b) => parseInt(a, 10) - parseInt(b, 10)),
+    bathrooms: [...bathrooms].sort((a, b) => parseInt(a, 10) - parseInt(b, 10)),
+    furnishing: furnishing.value,
+    areaMin: area.min,
+    areaMax: area.max,
     priceMin: prices.priceMin,
     priceMax: prices.priceMax,
     priceCurrency: prices.priceCurrency,

@@ -168,7 +168,7 @@ const SIGNALS = {
     const parsed = parseQuery(text, vocabulary);
     const type = parsed.propertyType ? vocabulary.types.get(parsed.propertyType) : null;
     if (type) return { category: "real-estate", label: type.label, score: 2 };
-    return parsed.bedrooms.length ? { category: "real-estate", label: "Property", score: 1 } : null;
+    return parsed.bedrooms.length || parsed.bathrooms.length ? { category: "real-estate", label: "Property", score: 1 } : null;
   },
   ...Object.fromEntries(
     Object.keys(ASSET_CONFIGS).map((category) => [
@@ -183,7 +183,7 @@ const SIGNALS = {
 
 /** Whether a marketplace's reader understood words that only make sense in it. */
 const OWN_WORDS = {
-  "real-estate": (understood) => Boolean(understood.propertyType || understood.bedrooms?.length || understood.amenities?.length || understood.completionStatus || understood.market),
+  "real-estate": (understood) => Boolean(understood.propertyType || understood.bedrooms?.length || understood.bathrooms?.length || understood.furnishing || understood.amenities?.length || understood.completionStatus || understood.market),
   ...Object.fromEntries(Object.keys(ASSET_CONFIGS).map((category) => [category, ownWords])),
 };
 
@@ -203,7 +203,7 @@ async function elsewhereFor(text, category, understood) {
   const found = others.filter((signal) => signal && signal.score === best).map(({ category: other, label }) => ({ category: other, label }));
   if (!found.length || !OWN_WORDS[category]?.(understood)) return found;
   const typeLabel = comparable(understood.propertyType?.label || "");
-  const onlyInsideBrand = category === "real-estate" && typeLabel && !understood.bedrooms?.length
+  const onlyInsideBrand = category === "real-estate" && typeLabel && !understood.bedrooms?.length && !understood.bathrooms?.length
     && found.some((signal) => signal.category !== "real-estate" && comparable(signal.label).split(" ").includes(typeLabel));
   return onlyInsideBrand ? found : [];
 }
