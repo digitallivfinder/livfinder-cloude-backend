@@ -7,11 +7,12 @@ import { AppError } from "../../utils/errors.js";
 import { detailResponse } from "../../utils/http.js";
 import { auditFromRequest } from "../system/audit.service.js";
 import * as calendar from "./calendar.service.js";
+import { publicOrigin } from "../../utils/publicOrigin.js";
 
 export const portalCalendarRouter = Router();
 
 const STATE_COOKIE = "livfinder_calendar_state";
-const redirectUri = (req) => `${req.protocol}://${req.get("host")}/v1/portal/calendar/google/callback`;
+const redirectUri = (req) => `${publicOrigin(req)}/v1/portal/calendar/google/callback`;
 const backToPortal = (res, result) => res.redirect(`${env.FRONTEND_URL}/portal/bookings?calendar=${result}`);
 
 portalCalendarRouter.get(

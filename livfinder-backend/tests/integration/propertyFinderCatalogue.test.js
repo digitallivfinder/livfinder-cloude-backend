@@ -103,9 +103,11 @@ describe("the type menus", () => {
 });
 
 describe("the amenity menus", () => {
-  it("offer Property Finder's 23 to real estate, in order", async () => {
-    const response = await pub.get("/v1/public/filter-options/real-estate/amenities");
-    expect(labels(response)).toEqual(AMENITIES);
+  it("offer Property Finder's 23 to real estate forms, in order; search only those with listings", async () => {
+    expect(labels(await pub.get("/v1/public/filter-options/real-estate/amenities", { all: "true" }))).toEqual(AMENITIES);
+    const search = await pub.get("/v1/public/filter-options/real-estate/amenities");
+    expect(labels(search)).toEqual(AMENITIES.filter((name) => labels(search).includes(name)));
+    expect(search.body.options.every((option) => option.listingCount > 0)).toBe(true);
     const form = await pub.get("/v1/public/features", { category: "real-estate" });
     expect(form.body.data.map((row) => row.name)).toEqual(AMENITIES);
   });
@@ -118,8 +120,10 @@ describe("the amenity menus", () => {
   it("give developments the same 23", async () => {
     const form = await pub.get("/v1/public/features", { category: "real-estate-developments" });
     expect(form.body.data.map((row) => row.name)).toEqual(AMENITIES);
+    // New Launch's menu offers only those some live development has (owner, 2026-12-03).
     const newLaunch = await pub.get("/v1/public/projects/filter-options/amenities");
-    expect(labels(newLaunch)).toEqual(AMENITIES);
+    expect(labels(newLaunch)).toEqual(AMENITIES.filter((name) => labels(newLaunch).includes(name)));
+    expect(newLaunch.body.options.every((option) => option.count > 0)).toBe(true);
   });
 
   it("leave yachts their own view features", async () => {
@@ -130,10 +134,11 @@ describe("the amenity menus", () => {
 });
 
 describe("New Launch (developments) menus", () => {
-  it("offer all five Property Finder unit types, with counts", async () => {
+  it("offer the five Property Finder unit types that live developments hold, with counts", async () => {
     const response = await pub.get("/v1/public/projects/filter-options/propertyType");
-    expect(labels(response)).toEqual(["Apartment", "Villa", "Townhouse", "Penthouse", "Duplex"]);
-    expect(response.body.options.every((option) => Number.isInteger(option.count))).toBe(true);
+    const five = ["Apartment", "Villa", "Townhouse", "Penthouse", "Duplex"];
+    expect(labels(response)).toEqual(five.filter((name) => labels(response).includes(name)));
+    expect(response.body.options.every((option) => Number.isInteger(option.count) && option.count > 0)).toBe(true);
   });
 
   it("offer no unit types or amenities for commercial", async () => {

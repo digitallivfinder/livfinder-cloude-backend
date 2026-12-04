@@ -6,6 +6,12 @@ import { aircraftSizeTypes, caseMaterialWords, marketCondition, watchConditionGr
 import { normalizeSearchInput, SORT_MAP, RANGE_FILTERS, FACET_FILTERS, DETAIL_FILTERS, COLOUR_FAMILIES } from "./searchFilters.js";
 import { serializeListingCard } from "../../serializers/listing.js";
 
+/** A text search's words, for matching one by one: at most 8, LIKE's wildcards escaped. */
+export function keywordWords(keyword) {
+  const words = String(keyword).trim().split(/\s+/).filter((word) => /[\p{L}\p{N}]/u.test(word)).slice(0, 8);
+  return (words.length ? words : [String(keyword).trim()]).map((word) => word.replace(/[\\%_]/g, (char) => `\\${char}`));
+}
+
 /**
  * The Call and WhatsApp numbers behind a listing's contact buttons — on its card and on its
  * page — so a button is never hidden. Needs `ls` (listing_search) and `org` (its company).
@@ -399,11 +405,15 @@ export async function buildSearchQuery(rawFilters = {}) {
   }
 
   if (filters.keyword) {
-    // Prefix-anchored on reference so "LF-2431" is an exact hit, contains on the
-    // rest. The projection keeps title and location_label on one row, so this
-    // stays a single-table scan.
-    conditions.push("(ls.title LIKE ? OR ls.location_label LIKE ? OR ls.reference = ?)");
-    params.push(`%${filters.keyword}%`, `%${filters.keyword}%`, filters.keyword.toUpperCase());
+    // Each word on its own, in any order: "view marina" and "townhouse ranches" find what the
+    // whole phrase could not, and anything the phrase found still matches. A reference
+    // ("LF-2431") is an exact hit. The projection keeps title and location_label on one row, so
+    // this stays a single-table scan. (The FULLTEXT index was tried for the smart search, 2026-12-03:
+    // it drops parts of words, one-letter words and "in"/"of", so it would lose results.)
+    const words = keywordWords(filters.keyword);
+    const each = words.map(() => "(ls.title LIKE ? OR ls.location_label LIKE ?)");
+    conditions.push(`((${each.join(" AND ")}) OR ls.reference = ?)`);
+    params.push(...words.flatMap((word) => [`%${word}%`, `%${word}%`]), filters.keyword.toUpperCase());
   }
 
   // Sellers without a working package stay out of search and the listing pages (0084). Their

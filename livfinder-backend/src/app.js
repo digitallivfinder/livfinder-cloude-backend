@@ -19,6 +19,7 @@ import { attachSession } from "./middleware/auth.js";
 import { csrfProtection, csrfTokenRoute } from "./middleware/csrf.js";
 import healthRouter from "./modules/system/health.routes.js";
 import publicRouter from "./modules/public/public.routes.js";
+import searchPublicRouter from "./modules/search/search.routes.js";
 import projectsPublicRouter from "./modules/projects/projects.routes.js";
 import authRouter from "./modules/auth/auth.routes.js";
 import accountsRouter from "./modules/accounts/accounts.routes.js";
@@ -126,6 +127,8 @@ export function createApp() {
   // Redis cache in front of every public read; see middleware/publicCache.js.
   app.use("/v1/public", publicResponseCache());
   app.use("/v1/public", publicFeedFormatsRouter);
+  // The smart search box; ahead of the general router's `/:category/…` catch-all for the same reason.
+  app.use("/v1/public/search", searchPublicRouter);
   app.use("/v1/public", projectsPublicRouter);
   app.use("/v1/public", publicRouter);
   app.use("/v1/auth", authRouter);

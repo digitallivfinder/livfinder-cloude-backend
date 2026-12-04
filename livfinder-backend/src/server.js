@@ -135,6 +135,19 @@ const server = app.listen(env.PORT, async () => {
     } catch (error) {
       logger.error({ err: error }, "email worker could not be started");
     }
+    // Smart search index (docs/plans/2026-12-03-smart-search.md): copies changed places and
+    // projects into Meilisearch. Without MEILI_URL it does nothing and search reads MySQL.
+    try {
+      const { startSearchIndexSync } = await import("./modules/search/searchIndex/sync.js");
+      startSearchIndexSync();
+      // Smart-search log rows older than 12 months.
+      const { purgeOldSearchLog } = await import("./modules/search/suggest.service.js");
+      const purge = () => purgeOldSearchLog().catch((error) => logger.error({ err: error }, "search log purge failed"));
+      purge();
+      setInterval(purge, 24 * 60 * 60 * 1000).unref();
+    } catch (error) {
+      logger.error({ err: error }, "search index sync could not be started");
+    }
     // Webhooks (0064): deliver lead events to companies' endpoints, with retries.
     try {
       const { startWebhookWorker } = await import("./modules/leads/webhooks.service.js");

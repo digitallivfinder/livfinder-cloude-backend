@@ -7,6 +7,8 @@ import { CAR_CONDITION_OPTIONS, MARKET_OPTIONS, WATCH_CASE_MATERIAL_OPTIONS, WAT
 import { resolveLocation, searchLocations, toEntity } from "../locations/locations.repository.js";
 import { heldListingsCondition } from "../accounts/entitlement.js";
 import { availabilityReady } from "./siteStatus.js";
+import { countListings } from "../search/search.repository.js";
+import { countProjects } from "../projects/projects.repository.js";
 
 /** "AND <listing not held>" for the counts below, so a filter never counts what search hides (0084). */
 async function heldAnd(alias = "listing_search") {
@@ -384,12 +386,66 @@ const FACET_KEY_COLUMN = {
 };
 
 /**
+ * A fixed list (segments, rent periods, seller types, colours, amenities …) narrowed to the values
+ * a search would find listings for, each with its count (owner, 2026-12-03: menus never offer an
+ * empty option). Counted by the search itself, so colour families, seller types and markets match
+ * exactly what picking the option returns. `base` is the rest of the search (purpose, segment).
+ */
+async function withListings(options, category, filterKey, base = {}) {
+  const counts = await Promise.all(
+    options.map((option) =>
+      // New Launch searches Real Estate Developments, not listings.
+      filterKey === "market" && option.value === "new_launch"
+        ? countProjects({})
+        : countListings({ category, ...base, [filterKey]: option.value })
+    )
+  );
+  return options
+    .map((option, index) => ({ ...option, listingCount: Number(counts[index]) || 0 }))
+    .filter((option) => option.listingCount > 0);
+}
+
+/**
  * Serves the homepage and listing-page async filter menus.
  *
  * `filterKey` is the frontend's own naming (carModel, yachtType, brand …); the
  * mapping to a data source lives here so the frontend keeps its vocabulary.
+ *
+ * Search menus offer only options with listings behind them; `all` (the add / edit forms) gets the
+ * whole catalogue.
  */
-export async function filterOptions(category, filterKey, { q = null, parent = null, purpose = null, segment = null, limit = 30, preferCountry = null, all = false } = {}) {
+export async function filterOptions(category, filterKey, options = {}) {
+  const rows = await catalogueOptions(category, filterKey, options);
+  if (options.all || !LIVE_COUNTED.has(filterKey) || !Array.isArray(rows) || !rows.length) return rows;
+  const definition = resolveCategory(category);
+  const realEstate = (definition?.listingType || "real-estate") === "real-estate";
+  const base = {
+    ...(options.purpose ? { purpose: options.purpose } : {}),
+    ...(realEstate && filterKey !== "propertySegment" && isPropertySegment(options.segment) ? { propertySegment: options.segment } : {}),
+    ...(filterKey === "rentPeriod" ? { purpose: "rent" } : {}),
+  };
+  return withListings(rows, category, filterKey, base);
+}
+
+/** The fixed lists `filterOptions` narrows to values with listings (the others are counted already). */
+const LIVE_COUNTED = new Set([
+  "propertySegment",
+  "rentPeriod",
+  "market",
+  "listedBy",
+  "amenities",
+  "exteriorColor",
+  "interiorColor",
+  "condition",
+  "isFullSet",
+  "caseMaterial",
+  "gender",
+  "movement",
+  "size",
+  "yachtType",
+]);
+
+async function catalogueOptions(category, filterKey, { q = null, parent = null, purpose = null, segment = null, limit = 30, preferCountry = null, all = false } = {}) {
   const definition = resolveCategory(category);
   const listingType = definition?.listingType || "real-estate";
 

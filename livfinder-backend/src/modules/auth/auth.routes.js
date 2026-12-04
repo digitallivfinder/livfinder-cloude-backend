@@ -17,6 +17,7 @@ import { safeFetch } from "../../utils/safeFetch.js";
 import { safeReturnPath } from "../../utils/returnPath.js";
 import { execute, queryOne } from "../../db/query.js";
 import * as mfa from "./mfa.service.js";
+import { publicOrigin } from "../../utils/publicOrigin.js";
 
 const router = Router();
 
@@ -382,7 +383,7 @@ router.get(
     } else {
       res.clearCookie(OAUTH_SELLER_COOKIE, { path: "/" });
     }
-    const redirectUri = `${req.protocol}://${req.get("host")}/v1/auth/oauth/${req.params.provider}/callback`;
+    const redirectUri = `${publicOrigin(req)}/v1/auth/oauth/${req.params.provider}/callback`;
     const url = new URL(configured.authorizeUrl);
     url.searchParams.set("client_id", configured.clientId);
     url.searchParams.set("redirect_uri", redirectUri);
@@ -416,7 +417,7 @@ router.get(
     const returnPath = safeReturnPath(req.cookies?.[OAUTH_RETURN_COOKIE]);
     res.clearCookie(OAUTH_RETURN_COOKIE, { path: "/" });
 
-    const redirectUri = `${req.protocol}://${req.get("host")}/v1/auth/oauth/${req.params.provider}/callback`;
+    const redirectUri = `${publicOrigin(req)}/v1/auth/oauth/${req.params.provider}/callback`;
     // Administrator-supplied URL: checked against the allow-list and private ranges before
     // the request leaves the process. See utils/safeFetch.js.
     const tokenResponse = await safeFetch(configured.tokenUrl, {

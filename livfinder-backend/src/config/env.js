@@ -156,6 +156,15 @@ const schema = z.object({
   CACHE_STALE_SECONDS: int(600),
   CACHE_MAX_ENTRY_BYTES: int(2 * 1024 * 1024),
   CACHE_COMMAND_TIMEOUT_MS: int(250),
+
+  // Search index for the smart search box (docs/plans/2026-12-03-smart-search.md). Empty MEILI_URL
+  // means no index: MySQL finds places and projects on its own, slower and without typo fixes.
+  MEILI_URL: z.string().optional().transform((value) => (value ? value.replace(/\/+$/, "") : null)),
+  MEILI_MASTER_KEY: z.string().optional().transform((value) => value || null),
+  // A search the index has not answered by then is answered by MySQL instead.
+  MEILI_TIMEOUT_MS: int(300),
+  // How often changed places and projects are copied into the index.
+  SEARCH_SYNC_SECONDS: int(30),
 });
 
 const parsed = schema.safeParse(process.env);
