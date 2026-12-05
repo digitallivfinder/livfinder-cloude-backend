@@ -1,3 +1,4 @@
+import { allMenuPermissionKeys, menuKeysFromCodes } from "./menuPermissions.js";
 import {
   query, queryOne, queryValue, adminPagination, adminList, int, bool, isoDate, applyColumnFilters, csvList,
 } from "./admin.shared.js";
@@ -206,7 +207,7 @@ export async function listAdminRoles({ page = 1, pageSize = 50 } = {}) {
   const { page: safePage, pageSize: safeSize, offset } = adminPagination({ page, pageSize });
   const [rows, total] = await Promise.all([
     query(
-      `SELECT r.id, r.code, r.name, r.description, r.scope, r.is_system, r.created_at,
+      `SELECT r.id, r.code, r.name, r.description, r.scope, r.is_system, r.created_at, r.menu_permissions_at,
               (SELECT COUNT(*) FROM user_roles ur WHERE ur.role_id = r.id) AS user_count
          FROM roles r WHERE r.scope = 'platform'
         ORDER BY r.sort_order ASC, r.id ASC LIMIT ${safeSize} OFFSET ${offset}`
@@ -214,10 +215,17 @@ export async function listAdminRoles({ page = 1, pageSize = 50 } = {}) {
     queryValue("SELECT COUNT(*) FROM roles WHERE scope = 'platform'"),
   ]);
 
-  const [permissions, scopes] = await Promise.all([
+  const [permissions, scopes, menuRows] = await Promise.all([
     query(`SELECT rp.role_id, p.code FROM role_permissions rp JOIN permissions p ON p.id = rp.permission_id`),
     query(`SELECT role_id, scope_type, scope_value FROM role_scopes ORDER BY scope_value`),
+    query(`SELECT role_id, permission_key FROM role_menu_permissions ORDER BY permission_key`),
   ]);
+  const menuByRole = menuRows.reduce((map, row) => {
+    const list = map.get(String(row.role_id)) || [];
+    list.push(row.permission_key);
+    map.set(String(row.role_id), list);
+    return map;
+  }, new Map());
   const byRole = permissions.reduce((map, row) => {
     const list = map.get(String(row.role_id)) || [];
     list.push(row.code);
@@ -252,6 +260,14 @@ export async function listAdminRoles({ page = 1, pageSize = 50 } = {}) {
     },
     items: rows.map((row) => {
       const dbCodes = byRole.get(String(row.id)) || [];
+      const scopeCategories = scopesByRole.get(String(row.id))?.categories ?? [];
+      // Permissions by sidebar menu (menuPermissions.js): the keys a role was saved with, or —
+      // for a role saved before — the keys its permissions and categories amount to.
+      const menuPermissions = row.code === "super_admin"
+        ? allMenuPermissionKeys()
+        : row.menu_permissions_at
+        ? menuByRole.get(String(row.id)) ?? []
+        : menuKeysFromCodes(dbCodes, scopeCategories.length ? new Set(scopeCategories) : null);
       return {
         id: String(row.id),
         slug: row.code,
@@ -260,7 +276,8 @@ export async function listAdminRoles({ page = 1, pageSize = 50 } = {}) {
         status: "active",
         // The table draws a System/Custom tag and a permission count from these two.
         type: bool(row.is_system) ? "system" : "custom",
-        permissionCount: dbCodes.length,
+        // Counted in the menu permissions the role window ticks, not the codes behind them.
+        permissionCount: menuPermissions.length,
         protectedFromDelete: bool(row.is_system),
         userCount: int(row.user_count) ?? 0,
         databasePermissions: dbCodes.sort(),
@@ -269,6 +286,8 @@ export async function listAdminRoles({ page = 1, pageSize = 50 } = {}) {
         // "restricted to nothing" — the UI needs to tell those apart.
         categoryScope: scopesByRole.get(String(row.id))?.categories ?? [],
         allCategories: (scopesByRole.get(String(row.id))?.categories ?? []).length === 0,
+        menuPermissions,
+        menuPermissionsSaved: Boolean(row.menu_permissions_at),
         createdAt: isoDate(row.created_at),
         updatedAt: isoDate(row.created_at),
       };
@@ -283,15 +302,37 @@ export async function getAdminRole(identifier) {
   const result = await listAdminRoles({ pageSize: 100 });
   const role = result.items.find((item) => item.id === String(identifier) || item.slug === identifier);
   if (!role) return null;
-  const activity = await query(
-    `SELECT a.occurred_at, a.action, a.subject_label, u.display_name AS actor_name
-       FROM audit_logs a LEFT JOIN users u ON u.id = a.actor_user_id
-      WHERE a.subject_type = 'role' AND a.subject_id = ? ORDER BY a.occurred_at DESC LIMIT 25`,
-    [Number(role.id)]
-  );
+  // The detail page's Assigned Users tab read `assignedUsers`, which this never sent, so the
+  // tab crashed the page (2026-12-05).
+  const [activity, assigned] = await Promise.all([
+    query(
+      `SELECT a.id, a.occurred_at, a.action, a.subject_label, u.display_name AS actor_name
+         FROM audit_logs a LEFT JOIN users u ON u.id = a.actor_user_id
+        WHERE a.subject_type = 'role' AND a.subject_id = ? ORDER BY a.occurred_at DESC LIMIT 25`,
+      [Number(role.id)]
+    ),
+    query(
+      `SELECT u.public_id, u.first_name, u.last_name, u.email, u.status, u.last_login_at, ur.granted_at
+         FROM user_roles ur JOIN users u ON u.id = ur.user_id
+        WHERE ur.role_id = ? AND u.deleted_at IS NULL
+        ORDER BY ur.granted_at DESC, u.id DESC`,
+      [Number(role.id)]
+    ),
+  ]);
   return {
     ...role,
+    assignedUsers: assigned.map((row) => ({
+      id: row.public_id,
+      firstName: row.first_name,
+      lastName: row.last_name,
+      email: row.email,
+      status: row.status,
+      lastLoginAt: isoDate(row.last_login_at),
+      // The tab's "Assigned Date" column: when the role was given, not when the account was made.
+      createdAt: isoDate(row.granted_at),
+    })),
     activity: activity.map((entry) => ({
+      id: String(entry.id),
       action: entry.action,
       actor: entry.actor_name,
       details: entry.subject_label,
@@ -511,6 +552,9 @@ export async function getAdminAccessUser(identifier) {
   const result = await listAdminAccessUsers({ pageSize: 200 });
   const user = result.items.find((item) => item.id === identifier || item.userId === identifier);
   if (!user) return null;
+  // What the user can do, by sidebar menu: every key of every role they hold.
+  const roles = await listAdminRoles({ pageSize: 100 });
+  const menuPermissions = [...new Set(roles.items.filter((role) => user.roleIds.includes(role.id)).flatMap((role) => role.menuPermissions))];
   const activity = await query(
     `SELECT occurred_at, action, subject_type, subject_label FROM audit_logs
       WHERE actor_user_id = ? ORDER BY occurred_at DESC LIMIT 50`,
@@ -518,6 +562,7 @@ export async function getAdminAccessUser(identifier) {
   );
   return {
     ...user,
+    menuPermissions,
     // The Edit User drawer on the detail page picks languages from this list.
     languageOptions: result.options.languages ?? [],
     activity: activity.map((entry) => ({
@@ -752,6 +797,8 @@ async function accessUserOptions() {
     roles: roles.map((role) => ({
       ...role,
       permissionIds: byId.get(String(role.id))?.permissions ?? [],
+      // The same role by sidebar menu, which is what the access summary draws now.
+      menuPermissions: byId.get(String(role.id))?.menuPermissions ?? [],
       permissionCount: byId.get(String(role.id))?.permissionCount ?? 0,
     })),
     statuses: options.staticOptions(["active", "suspended", "pending_verification", "banned"]),

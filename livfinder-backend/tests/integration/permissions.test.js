@@ -145,6 +145,15 @@ describe("category scope", () => {
     for (const row of rows) expect(Number(row.root_category_id)).toBe(2);
   });
 
+  it("lists the role's assigned users and its activity on the role's detail", async () => {
+    const response = await superAdmin.get(`/v1/admin/roles/${roleId}`);
+    expect(response.status).toBe(200);
+    expect(response.body.data.assignedUsers.map((user) => user.email)).toEqual([scopedEmail]);
+    expect(response.body.data.assignedUsers[0]).toMatchObject({ firstName: "Scope", lastName: "Tester", status: "active" });
+    expect(Array.isArray(response.body.data.activity)).toBe(true);
+    expect(response.body.data.activity.every((entry) => entry.id)).toBe(true);
+  });
+
   it("treats a role with no scope rows as unrestricted", async () => {
     const response = await superAdmin.get(`/v1/admin/roles/${roleId}`);
     expect(response.body.data.allCategories).toBe(false);

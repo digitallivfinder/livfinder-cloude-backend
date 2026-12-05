@@ -1,7 +1,8 @@
 import { query, queryOne, queryValue } from "../../db/query.js";
 import { bool, int, isoDate, isoDay, num } from "../../serializers/primitives.js";
 import { frontendCategoryId, listingTypeFor, resolveCategory, CATEGORY_DEFINITIONS } from "../../utils/categories.js";
-import { assertCategoryScope, categoryScopeFilter } from "../../middleware/auth.js";
+import { assertCategoryScope, categoryScopeFilter, holdsMenu } from "../../middleware/auth.js";
+import { AppError } from "../../utils/errors.js";
 
 /**
  * Shared helpers for the admin surface.
@@ -104,6 +105,46 @@ export function scopedRootCategoryIds(req) {
   return CATEGORY_DEFINITIONS.filter((entry) => allowed.includes(entry.listingType)).map((entry) => entry.rootId);
 }
 
+/* -------------------------------------------------------------------------- */
+/* Menu permissions on a category's listings (menuPermissions.js, 2026-12-05)  */
+/* -------------------------------------------------------------------------- */
+
+/** `<category>:listings:<row>:<action>` for a listing's root category. */
+const listingKey = (listingType, rowAction) => `${listingType}:listings:${rowAction.replace(".", ":")}`;
+
+/**
+ * Which listing row and action a moderation decision needs: approving and rejecting are Listing
+ * approvals; archiving and featuring are the Listings row's own actions.
+ */
+export function moderationAction(decision) {
+  if (decision === "archive") return "listings.archive";
+  if (decision === "feature" || decision === "unfeature") return "listings.feature";
+  return String(decision).startsWith("approve") ? "approvals.approve" : "approvals.reject";
+}
+
+/**
+ * The caller must hold one of `rowActions` ("listings.view", "approvals.approve", …) in the
+ * listing's own category. Refused as not found, like the category scope: confirming that a
+ * record exists is itself a disclosure.
+ */
+export function assertListingMenu(req, rootCategoryId, ...rowActions) {
+  if (rootCategoryId == null) return;
+  const definition = CATEGORY_DEFINITIONS.find((entry) => String(entry.rootId) === String(rootCategoryId));
+  if (!definition) return;
+  if (!rowActions.some((rowAction) => holdsMenu(req, listingKey(definition.listingType, rowAction)))) {
+    throw AppError.notFound("That record was not found.");
+  }
+}
+
+/** The root category ids whose listings the caller may see, or null for every category. */
+export function menuRootCategoryIds(req, ...rowActions) {
+  if (req.auth?.platform?.isSuperAdmin) return null;
+  const allowed = CATEGORY_DEFINITIONS.filter((definition) =>
+    rowActions.some((rowAction) => holdsMenu(req, listingKey(definition.listingType, rowAction)))
+  );
+  return allowed.length === CATEGORY_DEFINITIONS.length ? null : allowed.map((definition) => definition.rootId);
+}
+
 /**
  * Route guard for endpoints addressed by listing id.
  *
@@ -112,7 +153,7 @@ export function scopedRootCategoryIds(req) {
  * the handler runs, and every listing route is covered the same way — including any added later,
  * because the guard sits in the route definition rather than inside the business logic.
  */
-export function scopeListingParam(param = "id") {
+export function scopeListingParam(param = "id", rowActions = null) {
   return async (req, res, next) => {
     try {
       const identifier = req.params?.[param];
@@ -122,7 +163,9 @@ export function scopeListingParam(param = "id") {
         [identifier, identifier]
       );
       // A missing listing is the handler's 404 to raise, with its own wording.
-      if (row) assertRootCategoryScope(req, row.root_category_id);
+      const needed = typeof rowActions === "function" ? rowActions(req) : rowActions;
+      if (row && needed) assertListingMenu(req, row.root_category_id, ...[needed].flat());
+      else if (row) assertRootCategoryScope(req, row.root_category_id);
       return next();
     } catch (error) {
       return next(error);
@@ -130,19 +173,19 @@ export function scopeListingParam(param = "id") {
   };
 }
 
-/** The same, for a development addressed by id. */
-export function scopeDevelopmentParam(param = "id") {
+/**
+ * A development addressed by id: the Developments page's own keys (`actions`, any one will do).
+ * Developments are their own category (Real Estate Developments), but a project's category row
+ * points at Real Estate, so the category scope cannot tell; the menu keys can. Hidden (404) for
+ * a caller without them, so a guessed id reveals nothing.
+ */
+export function scopeDevelopmentParam(param = "id", actions = ["developments:view", "approvals:view"]) {
   return async (req, res, next) => {
     try {
       const identifier = req.params?.[param];
       if (!identifier) return next();
-      const row = await queryOne(
-        "SELECT category_id FROM projects WHERE (public_id = ? OR slug = ?) AND deleted_at IS NULL LIMIT 1",
-        [identifier, identifier]
-      );
-      if (row) {
-        const category = await queryOne("SELECT root_category_id FROM categories WHERE id = ?", [row.category_id]);
-        assertRootCategoryScope(req, category?.root_category_id);
+      if (!actions.some((action) => holdsMenu(req, `real-estate-developments:listings:${action}`))) {
+        throw AppError.notFound("That development was not found.");
       }
       return next();
     } catch (error) {

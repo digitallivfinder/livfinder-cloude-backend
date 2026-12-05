@@ -1,15 +1,16 @@
+import { menuPermissionCatalog } from "./menuPermissions.js";
 import { Router } from "express";
 import { z } from "zod";
 import { asyncHandler } from "../../middleware/errors.js";
 import { validate, q } from "../../middleware/validation.js";
 import { writeLimiter } from "../../middleware/rateLimit.js";
-import { requireAuth, requireAdmin, requirePermission, requireCategoryScope, requireStepUp } from "../../middleware/auth.js";
-import { assertRootCategoryScope, scopedRootCategoryIds, scopeListingParam, scopeDevelopmentParam } from "./admin.shared.js";
+import { holdsMenu, requireAuth, requireAdmin, requirePermission, requireMenu, requireStepUp } from "../../middleware/auth.js";
+import { assertListingMenu, menuRootCategoryIds, moderationAction, scopeListingParam, scopeDevelopmentParam } from "./admin.shared.js";
 import { detailResponse, listResponse } from "../../utils/http.js";
 import { AppError } from "../../utils/errors.js";
-import { execute, queryOne, queryValue } from "../../db/query.js";
+import { execute, query, queryOne, queryValue } from "../../db/query.js";
 import { CATEGORY_AVAILABILITY, SITE_MODES, readSiteStatus } from "../public/siteStatus.js";
-import { resolveCategory } from "../../utils/categories.js";
+import { CATEGORY_DEFINITIONS, resolveCategory } from "../../utils/categories.js";
 import { revisionForReview } from "../listings/listingRevisions.service.js";
 import { projectRevisionForReview } from "../projects/projectRevisions.service.js";
 import { auditFromRequest } from "../system/audit.service.js";
@@ -32,7 +33,7 @@ import { createFeedToken, revokeFeedToken } from "../leads/leadFeedTokens.servic
 import { WEBHOOK_EVENTS, createWebhook, deleteWebhook, listDeliveries, rotateWebhookSecret, sendTestEvent, updateWebhook } from "../leads/webhooks.service.js";
 import { createApiClient, revokeApiClient, updateApiClient } from "../portal/organization.service.js";
 import { sendLeadDocument } from "../leads/leads.routes.js";
-import { sellerTypeChangePreview, setSellerType } from "../accounts/sellerType.js";
+import { DEVELOPMENTS_ROOT_ID, sellerTypeChangePreview, setSellerType } from "../accounts/sellerType.js";
 import * as teamInvitations from "../accounts/teamInvitation.service.js";
 import { adminPermissionUniverse } from "../auth/adminPermissions.js";
 import { toAdminPermissions } from "../auth/adminPermissions.js";
@@ -112,6 +113,7 @@ const params = (req) => q(req) || {};
 router.get(
   "/dashboard",
   requirePermission("analytics.view", "listings.view", "users.view"),
+  requireMenu("dashboard:dashboard:dashboard:view"),
   asyncHandler(async (req, res) => res.json(detailResponse(await dashboard.adminDashboard({ period: String(req.query.period ?? "30") }))))
 );
 
@@ -119,6 +121,7 @@ router.get(
 router.get(
   "/seo-analytics",
   requirePermission("analytics.view"),
+  requireMenu("settings:seo-analytics:seo-analytics:view"),
   validate({ query: z.object({ period: z.enum(Object.keys(SEO_PERIODS)).optional() }) }),
   asyncHandler(async (req, res) => res.json(detailResponse(await seoAnalytics({ period: req.query.period }))))
 );
@@ -191,7 +194,8 @@ router.delete(
 router.get(
   "/categories/:category/dashboard",
   requirePermission("listings.view"),
-  requireCategoryScope("params", "category"),
+  // Each category's Dashboard is its own permission (menuPermissions.js).
+  requireMenu((req) => `${resolveCategory(req.params.category)?.listingType ?? req.params.category}:dashboard:dashboard:view`),
   validate({ query: z.object({ period: z.enum(["7d", "30d", "90d"]).optional() }) }),
   asyncHandler(async (req, res) => {
     // Developments live in `projects`, not `listings`, so they have their own reader.
@@ -205,6 +209,101 @@ router.get(
 );
 
 /* -------------------------------------------------------------------------- */
+/* Menu permissions on a category's leads and contacts (menuPermissions.js)    */
+/* -------------------------------------------------------------------------- */
+
+const LISTING_TYPES = CATEGORY_DEFINITIONS.map((definition) => definition.listingType);
+
+/**
+ * A category page's list: the `category` it asks for must be one where the caller holds
+ * `<category>:<page>:<row>:<action>`. A list across every category (no category it can resolve)
+ * needs that key in every category. The lists default to Real Estate, as listAdminLeads does.
+ */
+function requireCategoryListMenu(pageRowAction) {
+  return requireMenu((req) => {
+    const asked = req.query?.category ?? "real-estate";
+    const category = resolveCategory(asked)?.listingType;
+    if (category) return `${category}:${pageRowAction}`;
+    return LISTING_TYPES.every((type) => holdsMenu(req, `${type}:${pageRowAction}`)) ? `${LISTING_TYPES[0]}:${pageRowAction}` : null;
+  });
+}
+
+/**
+ * One lead: the key(s) in the lead's own category — `rowAction` may be a function of the request
+ * returning several, all needed. Not found when the caller lacks one.
+ */
+function requireLeadMenu(rowAction) {
+  return async (req, res, next) => {
+    try {
+      const row = await queryOne("SELECT root_category_id FROM leads WHERE (public_id = ? OR reference = ?) AND deleted_at IS NULL LIMIT 1", [req.params.id, req.params.id]);
+      const category = row ? CATEGORY_DEFINITIONS.find((entry) => String(entry.rootId) === String(row.root_category_id))?.listingType : null;
+      const actions = [typeof rowAction === "function" ? rowAction(req) : rowAction].flat();
+      if (row && category && !actions.every((action) => holdsMenu(req, `${category}:leads:leads:${action}`))) throw AppError.notFound("That lead was not found.");
+      return next();
+    } catch (error) {
+      return next(error);
+    }
+  };
+}
+
+/** A contact can hold leads in several categories: the key in at least one of them. */
+/**
+ * A contact's Contacts key. A contact has no category of its own, so one that is open is checked
+ * in the categories of its leads (any of them will do); a new contact, or one with no leads, in
+ * any category.
+ */
+const requireContactMenu = (action) => async (req, res, next) => {
+  try {
+    let types = LISTING_TYPES;
+    if (req.params?.id) {
+      const rows = await query(
+        `SELECT DISTINCT COALESCE(l.root_category_id, IF(l.project_id IS NULL, NULL, ?)) AS root_id
+           FROM leads l JOIN crm_contacts c ON c.id = l.contact_id
+          WHERE c.public_id = ? AND l.deleted_at IS NULL`,
+        [DEVELOPMENTS_ROOT_ID, req.params.id]
+      );
+      const own = rows.map((entry) => CATEGORY_DEFINITIONS.find((definition) => String(definition.rootId) === String(entry.root_id))?.listingType).filter(Boolean);
+      if (own.length) types = own;
+    }
+    if (types.some((type) => holdsMenu(req, `${type}:contacts:contacts:${action}`))) return next();
+    throw req.params?.id ? AppError.notFound("That contact was not found.") : AppError.forbidden();
+  } catch (error) {
+    return next(error);
+  }
+};
+
+/** Each location level is its own row under Manage → Locations. */
+const LOCATION_ROWS = { country: "countries", state: "states", city: "cities", district: "communities", community: "communities", sub_community: "sub-communities" };
+const locationKey = (level, action) => (LOCATION_ROWS[level] ? `manage:locations:${LOCATION_ROWS[level]}:${action}` : null);
+
+/** A location write: the key for the level being written (the body's, else the row's own). */
+function requireLocationMenu(action) {
+  return async (req, res, next) => {
+    try {
+      let level = req.body?.level;
+      if (!level && req.params?.id) {
+        level = await queryValue("SELECT level FROM locations WHERE id = ? OR public_id = ? OR slug = ? LIMIT 1", [
+          /^\d+$/.test(String(req.params.id)) ? Number(req.params.id) : 0, req.params.id, req.params.id,
+        ]);
+      }
+      const key = locationKey(level, action);
+      if (key && !holdsMenu(req, key)) throw AppError.forbidden();
+      return next();
+    } catch (error) {
+      return next(error);
+    }
+  };
+}
+
+/** Review decisions: hiding is Reject, showing again is Publish, archiving and restoring Archive. */
+const REPORT_ACTION_KEYS = Object.freeze({
+  assign: "manage:reports:reports:assign",
+  note: "manage:reports:reports:edit",
+});
+
+const REVIEW_ACTIONS = { hide: "reject", unhide: "publish", archive: "archive", restore: "archive" };
+
+/* -------------------------------------------------------------------------- */
 /* Listings                                                                    */
 /* -------------------------------------------------------------------------- */
 
@@ -213,7 +312,7 @@ router.get(
   requirePermission("listings.view"),
   validate({ query: listQuery }),
   asyncHandler(async (req, res) =>
-    res.json(await catalog.listAdminListings({ ...params(req), scopedRootIds: scopedRootCategoryIds(req) }))
+    res.json(await catalog.listAdminListings({ ...params(req), scopedRootIds: menuRootCategoryIds(req, "listings.view", "approvals.view") }))
   )
 );
 
@@ -225,7 +324,7 @@ router.get(
     const { listListingMedia } = await import("../media/listingMedia.service.js");
     const result = await getListingDetail({ publicId: req.params.id, reference: req.params.id }, { source: "any", includePrivate: true });
     if (!result) throw AppError.notFound("That listing was not found.");
-    assertRootCategoryScope(req, result.raw.root_category_id);
+    assertListingMenu(req, result.raw.root_category_id, "listings.view", "approvals.view");
     const [[summary], engagement, media] = await Promise.all([
       catalog.listAdminListings({ search: result.raw.reference, pageSize: 1 }).then((page) => page.items),
       crm.getAdminListingEngagement({ listingId: result.raw.id }),
@@ -282,7 +381,7 @@ router.post(
       try {
         const row = await queryOne("SELECT root_category_id FROM listings WHERE (public_id = ? OR reference = ?) AND deleted_at IS NULL LIMIT 1", [id, id]);
         if (!row) throw AppError.notFound("That listing was not found.");
-        assertRootCategoryScope(req, row.root_category_id);
+        assertListingMenu(req, row.root_category_id, moderationAction(decision));
         const result = await mutations.moderateListing({ identifier: id, decision, reason, userId: req.auth.user.id });
         results.push({ id, ok: true, status: result.status, changes: result.changes ?? null });
       } catch (error) {
@@ -303,8 +402,10 @@ router.post(
 router.patch(
   "/listings/:id/moderation",
   writeLimiter,
-  requirePermission("listings.moderate"),
-  scopeListingParam(),
+  // Approve / reject, Archive and Feature are separate permissions; scopeListingParam checks the
+  // decision's own key in the listing's category.
+  requirePermission("listings.moderate", "listings.archive", "listings.feature"),
+  scopeListingParam("id", (req) => moderationAction(req.body?.decision)),
   validate({ body: mutations.moderateListingSchema }),
   asyncHandler(async (req, res) => {
     const result = await mutations.moderateListing({ identifier: req.params.id, ...req.body, userId: req.auth.user.id });
@@ -329,7 +430,7 @@ router.patch(
     const { updateListing } = await import("../listings/listings.service.js");
     const listing = await getListingOwnership({ publicId: req.params.id, reference: req.params.id });
     if (!listing) throw AppError.notFound("That listing was not found.");
-    assertRootCategoryScope(req, listing.root_category_id);
+    assertListingMenu(req, listing.root_category_id, "listings.edit");
     await updateListing({
       listing,
       payload,
@@ -346,7 +447,7 @@ router.delete(
   "/listings/:id",
   writeLimiter,
   requirePermission("listings.delete"),
-  scopeListingParam(),
+  scopeListingParam("id", "listings.delete"),
   asyncHandler(async (req, res) => {
     const result = await mutations.deleteAdminListing({ identifier: req.params.id, userId: req.auth.user.id });
     await auditFromRequest(req, { action: "listing.deleted", subjectType: "listing", subjectLabel: req.params.id });
@@ -381,7 +482,7 @@ router.patch(
   "/developments/:id",
   writeLimiter,
   requirePermission("developments.edit"),
-  scopeDevelopmentParam(),
+  scopeDevelopmentParam("id", ["developments:edit"]),
   validate({ body: mutations.developmentSchema.partial().extend({ name: z.string().trim().min(1).max(200) }) }),
   asyncHandler(async (req, res) => {
     // Same rule as listings: a rejection has to tell the developer why.
@@ -400,7 +501,7 @@ router.delete(
   "/developments/:id",
   writeLimiter,
   requirePermission("developments.delete"),
-  scopeDevelopmentParam(),
+  scopeDevelopmentParam("id", ["developments:delete"]),
   asyncHandler(async (req, res) => {
     const result = await mutations.archiveDevelopment({ identifier: req.params.id });
     await auditFromRequest(req, { action: "development.archived", subjectType: "project", subjectLabel: req.params.id });
@@ -425,6 +526,8 @@ router.patch(
   writeLimiter,
   requirePermission("developments.edit"),
   scopeDevelopmentParam(),
+  // Deciding a developer's changes is Development approvals, not editing the development.
+  requireMenu((req) => `real-estate-developments:listings:approvals:${String(req.body?.decision).startsWith("approve") ? "approve" : "reject"}`),
   validate({ body: mutations.developmentChangesSchema }),
   asyncHandler(async (req, res) => {
     const result = await mutations.decideDevelopmentChanges({ identifier: req.params.id, ...req.body, userId: req.auth.user.id });
@@ -572,6 +675,8 @@ router.patch(
   "/companies/:id/category-access",
   writeLimiter,
   requirePermission("categoryAccess.decide"),
+  // Approving and rejecting a category request are separate permissions (revoke is a rejection).
+  requireMenu((req) => `manage:categories:requests:${req.body?.decision === "approve" ? "approve" : "reject"}`),
   validate({ body: mutations.categoryAccessSchema }),
   asyncHandler(async (req, res) => {
     const result = await mutations.decideCategoryAccess({
@@ -588,6 +693,8 @@ router.patch(
   "/individuals/:id/category-access",
   writeLimiter,
   requirePermission("categoryAccess.decide"),
+  // Approving and rejecting a category request are separate permissions (revoke is a rejection).
+  requireMenu((req) => `manage:categories:requests:${req.body?.decision === "approve" ? "approve" : "reject"}`),
   validate({ body: mutations.categoryAccessSchema }),
   asyncHandler(async (req, res) => {
     const result = await mutations.decideCategoryAccess({
@@ -1080,6 +1187,7 @@ router.get(
 router.get(
   "/packages",
   requirePermission("finance.view"),
+  requireMenu("billing:plans:plans:view"),
   asyncHandler(async (req, res) => res.json({ data: await catalog.listAdminPackages() }))
 );
 
@@ -1088,12 +1196,14 @@ router.get(
 router.get(
   "/plans",
   requirePermission("finance.view"),
+  requireMenu("billing:plans:plans:view"),
   asyncHandler(async (req, res) => res.json({ data: await catalog.listAdminPlans() }))
 );
 
 router.get(
   "/plans/:id",
   requirePermission("finance.view"),
+  requireMenu("billing:plans:plans:view"),
   asyncHandler(async (req, res) => {
     const plan = await catalog.getAdminPlan(req.params.id);
     if (!plan) throw AppError.notFound("That plan was not found.");
@@ -1105,6 +1215,7 @@ router.post(
   "/plans",
   writeLimiter,
   requirePermission("finance.plans"),
+  requireMenu("billing:plans:plans:edit"),
   validate({ body: mutations.planSchema }),
   asyncHandler(async (req, res) => {
     const result = await mutations.upsertPlan({ identifier: null, payload: req.body, userId: req.auth.user.id });
@@ -1117,6 +1228,7 @@ router.patch(
   "/plans/:id",
   writeLimiter,
   requirePermission("finance.plans"),
+  requireMenu("billing:plans:plans:edit"),
   validate({ body: mutations.planSchema.partial() }),
   asyncHandler(async (req, res) => {
     const result = await mutations.upsertPlan({ identifier: req.params.id, payload: req.body, userId: req.auth.user.id });
@@ -1191,6 +1303,7 @@ router.get(
 router.get(
   "/locations/:id",
   requirePermission("locations.view"),
+  requireLocationMenu("view"),
   asyncHandler(async (req, res) => {
     const location = await catalog.getAdminLocation(req.params.id);
     if (!location) throw AppError.notFound("That location was not found.");
@@ -1203,6 +1316,7 @@ router.post(
   writeLimiter,
   requirePermission("locations.create"),
   validate({ body: mutations.locationSchema }),
+  requireLocationMenu("create"),
   asyncHandler(async (req, res) => {
     const result = await mutations.createLocation({ payload: req.body, userId: req.auth.user.id });
     await auditFromRequest(req, { action: "location.created", subjectType: "location", subjectLabel: req.body.name, changes: req.body });
@@ -1215,6 +1329,7 @@ router.patch(
   writeLimiter,
   requirePermission("locations.edit"),
   validate({ body: mutations.locationSchema.partial() }),
+  requireLocationMenu("edit"),
   asyncHandler(async (req, res) => {
     const result = await mutations.updateLocation({ identifier: req.params.id, payload: req.body });
     await auditFromRequest(req, { action: "location.updated", subjectType: "location", subjectLabel: req.params.id, changes: req.body });
@@ -1226,6 +1341,7 @@ router.delete(
   "/locations/:id",
   writeLimiter,
   requirePermission("locations.delete"),
+  requireLocationMenu("delete"),
   asyncHandler(async (req, res) => {
     const result = await mutations.archiveLocation({ identifier: req.params.id });
     await auditFromRequest(req, { action: "location.archived", subjectType: "location", subjectLabel: req.params.id });
@@ -1355,6 +1471,7 @@ router.delete(
 router.get(
   "/leads",
   requirePermission("leads.view"),
+  requireCategoryListMenu("leads:leads:view"),
   validate({ query: listQuery }),
   asyncHandler(async (req, res) => res.json(await crm.listAdminLeads(params(req))))
 );
@@ -1362,6 +1479,7 @@ router.get(
 router.get(
   "/leads/:id",
   requirePermission("leads.view"),
+  requireLeadMenu("view"),
   asyncHandler(async (req, res) => {
     const lead = await crm.getAdminLead(req.params.id);
     if (!lead) throw AppError.notFound("That lead was not found.");
@@ -1372,6 +1490,7 @@ router.get(
 router.get(
   "/leads/:id/documents/:documentId",
   requirePermission("leads.view"),
+  requireLeadMenu("view"),
   asyncHandler(async (req, res) => {
     const leadId = await crm.adminLeadId(req.params.id);
     if (!leadId) throw AppError.notFound("That lead was not found.");
@@ -1382,7 +1501,14 @@ router.get(
 router.patch(
   "/leads/:id",
   writeLimiter,
-  requirePermission("leads.edit"),
+  requirePermission("leads.edit", "leads.assign"),
+  // Changing the agent is Assign; anything else is Edit; a change to both needs both.
+  requireLeadMenu((req) => {
+    const fields = Object.keys(req.body ?? {});
+    const assigning = fields.includes("ownerAgentId");
+    const editing = fields.some((field) => field !== "ownerAgentId");
+    return [...(editing || !assigning ? ["edit"] : []), ...(assigning ? ["assign"] : [])];
+  }),
   validate({ body: mutations.leadUpdateSchema }),
   asyncHandler(async (req, res) => {
     const result = await mutations.updateAdminLead({ identifier: req.params.id, payload: req.body, userId: req.auth.user.id });
@@ -1394,6 +1520,7 @@ router.patch(
 router.get(
   "/contacts",
   requirePermission("inquiries.view"),
+  requireCategoryListMenu("contacts:contacts:view"),
   validate({ query: listQuery }),
   asyncHandler(async (req, res) => res.json(await crm.listAdminContacts(params(req))))
 );
@@ -1403,6 +1530,7 @@ router.post(
   "/contacts",
   writeLimiter,
   requirePermission("leads.create"),
+  requireContactMenu("create"),
   validate({ body: contactWriteSchema }),
   asyncHandler(async (req, res) => {
     const result = await createAdminContact({ payload: req.body, userId: req.auth.user.id });
@@ -1415,6 +1543,7 @@ router.patch(
   "/contacts/:id",
   writeLimiter,
   requirePermission("leads.edit"),
+  requireContactMenu("edit"),
   validate({ body: contactWriteSchema.partial().omit({ companyId: true }) }),
   asyncHandler(async (req, res) => {
     const result = await updateAdminContact({ identifier: req.params.id, payload: req.body });
@@ -1427,6 +1556,7 @@ router.delete(
   "/contacts/:id",
   writeLimiter,
   requirePermission("leads.delete"),
+  requireContactMenu("delete"),
   asyncHandler(async (req, res) => {
     const result = await archiveAdminContact({ identifier: req.params.id });
     await auditFromRequest(req, { action: "contact.archived", subjectType: "contact", subjectLabel: req.params.id });
@@ -1437,6 +1567,7 @@ router.delete(
 router.get(
   "/contacts/:id",
   requirePermission("inquiries.view"),
+  requireContactMenu("view"),
   asyncHandler(async (req, res) => {
     const contact = await crm.getAdminContact(req.params.id);
     if (!contact) throw AppError.notFound("That contact was not found.");
@@ -1451,6 +1582,8 @@ router.get(
 router.get(
   "/articles",
   requirePermission("content.view"),
+  // The Blog's own permissions; the placeholder Pages screen shares the content codes.
+  requireMenu("marketing:blog:articles:view"),
   validate({ query: listQuery }),
   asyncHandler(async (req, res) => res.json(await content.listAdminArticles(params(req))))
 );
@@ -1458,12 +1591,16 @@ router.get(
 router.get(
   "/articles/options",
   requirePermission("content.view"),
+  // The Blog's own permissions; the placeholder Pages screen shares the content codes.
+  requireMenu("marketing:blog:articles:view"),
   asyncHandler(async (req, res) => res.json(detailResponse(await content.adminArticleOptions())))
 );
 
 router.get(
   "/articles/:id",
   requirePermission("content.view"),
+  // The Blog's own permissions; the placeholder Pages screen shares the content codes.
+  requireMenu("marketing:blog:articles:view"),
   asyncHandler(async (req, res) => {
     const article = await content.getAdminArticle(req.params.id);
     if (!article) throw AppError.notFound("That article was not found.");
@@ -1475,10 +1612,11 @@ router.post(
   "/articles",
   writeLimiter,
   requirePermission("content.create"),
+  requireMenu("marketing:blog:articles:create"),
   validate({ body: mutations.articleSchema }),
   asyncHandler(async (req, res) => {
     // Publishing is a separate permission from authoring.
-    if (req.body.status === "published" && !req.auth.platform.isSuperAdmin && !req.auth.platform.permissions.has("content.publish")) {
+    if (req.body.status === "published" && !holdsMenu(req, "marketing:blog:articles:publish")) {
       throw AppError.forbidden("You can create drafts but not publish them.");
     }
     const result = await mutations.createArticle({ payload: req.body, userId: req.auth.user.id });
@@ -1491,9 +1629,10 @@ router.patch(
   "/articles/:id",
   writeLimiter,
   requirePermission("content.edit"),
+  requireMenu("marketing:blog:articles:edit"),
   validate({ body: mutations.articleSchema.partial() }),
   asyncHandler(async (req, res) => {
-    if (req.body.status === "published" && !req.auth.platform.isSuperAdmin && !req.auth.platform.permissions.has("content.publish")) {
+    if (req.body.status === "published" && !holdsMenu(req, "marketing:blog:articles:publish")) {
       throw AppError.forbidden("You can edit drafts but not publish them.");
     }
     const result = await mutations.updateArticle({ identifier: req.params.id, payload: req.body, userId: req.auth.user.id });
@@ -1505,7 +1644,13 @@ router.patch(
 router.patch(
   "/articles/:id/status",
   writeLimiter,
-  requirePermission("content.publish"),
+  // Archiving is the Archive key; back to draft is Unpublish or Restore (Publish or Archive);
+  // everything else is Publish.
+  requireMenu((req) => req.body?.status === "archived"
+    ? "marketing:blog:articles:archive"
+    : req.body?.status === "draft"
+    ? ["marketing:blog:articles:publish", "marketing:blog:articles:archive"]
+    : "marketing:blog:articles:publish"),
   validate({ body: z.object({ status: z.enum(["draft", "in_review", "scheduled", "published", "archived"]) }) }),
   asyncHandler(async (req, res) => {
     const result = await mutations.setArticleStatus({ identifier: req.params.id, status: req.body.status, userId: req.auth.user.id });
@@ -1518,6 +1663,7 @@ router.delete(
   "/articles/:id",
   writeLimiter,
   requirePermission("content.delete"),
+  requireMenu("marketing:blog:articles:archive"),
   asyncHandler(async (req, res) => {
     const result = await mutations.deleteArticle({ identifier: req.params.id });
     await auditFromRequest(req, { action: "article.archived", subjectType: "post", subjectLabel: req.params.id });
@@ -1609,6 +1755,7 @@ router.patch(
   writeLimiter,
   requirePermission("reviews.moderate", "reviews.archive"),
   validate({ body: mutations.reviewModerationSchema }),
+  requireMenu((req) => `manage:reviews:reviews:${REVIEW_ACTIONS[req.body.decision]}`),
   asyncHandler(async (req, res) => {
     const result = await mutations.moderateReview({ identifier: req.params.id, ...req.body, userId: req.auth.user.id });
     await auditFromRequest(req, { action: `review.${req.body.decision}`, subjectType: "review", subjectLabel: req.params.id, changes: req.body });
@@ -1647,7 +1794,9 @@ router.get(
 router.patch(
   "/reports/:id",
   writeLimiter,
-  requirePermission("reports.resolve"),
+  // One endpoint for every report action, so each action is checked by its own key: assigning
+  // is Assign, a note is Edit, and a status change (triage, resolve, dismiss…) is Resolve.
+  requireMenu((req) => REPORT_ACTION_KEYS[req.body?.action] ?? "manage:reports:reports:resolve"),
   validate({ body: mutations.reportActionSchema }),
   asyncHandler(async (req, res) => {
     const result = await mutations.actOnReport({ identifier: req.params.id, payload: req.body, userId: req.auth.user.id });
@@ -1679,6 +1828,7 @@ router.patch(
   "/launch",
   writeLimiter,
   requirePermission("settings.edit"),
+  requireMenu("settings:general:general:edit"),
   validate({ body: launchSchema }),
   asyncHandler(async (req, res) => {
     const { mode, categories = {} } = req.body;
@@ -1705,6 +1855,8 @@ router.patch(
 router.get(
   "/settings/general",
   requirePermission("settings.view"),
+  // Settings → General's own permissions; Payment Settings shares the settings codes.
+  requireMenu("settings:general:general:view"),
   asyncHandler(async (req, res) => {
     const [document, flat] = await Promise.all([
       settings.getSettingsDocument("admin_general"),
@@ -1717,6 +1869,7 @@ router.get(
 router.get(
   "/settings/general/options",
   requirePermission("settings.view"),
+  requireMenu("settings:general:general:view"),
   asyncHandler(async (req, res) => res.json(detailResponse(await settings.generalSettingsOptions())))
 );
 
@@ -1724,6 +1877,8 @@ router.patch(
   "/settings/general",
   writeLimiter,
   requirePermission("settings.edit"),
+  // Settings → General's own permissions; Payment Settings shares the settings codes.
+  requireMenu("settings:general:general:edit"),
   validate({ body: z.record(z.string().max(120), z.unknown()) }),
   asyncHandler(async (req, res) => {
     const result = await settings.updateSettingsDocument({
@@ -1745,6 +1900,7 @@ router.patch(
 router.get(
   "/settings/payment",
   requirePermission("settings.view", "finance.view"),
+  requireMenu("billing:payment-settings:payment-settings:view"),
   asyncHandler(async (req, res) => {
     const [document, flat] = await Promise.all([
       settings.getSettingsDocument("admin_payment"),
@@ -1759,6 +1915,7 @@ router.get(
 router.get(
   "/settings/payment/options",
   requirePermission("settings.view", "finance.view"),
+  requireMenu("billing:payment-settings:payment-settings:view"),
   asyncHandler(async (req, res) => res.json(detailResponse(await settings.paymentSettingsOptions())))
 );
 
@@ -1766,6 +1923,7 @@ router.patch(
   "/settings/payment",
   writeLimiter,
   requirePermission("settings.manage"),
+  requireMenu("billing:payment-settings:payment-settings:edit"),
   // SEC-IAM-011: high-risk, so the session must have re-proved itself recently.
   requireStepUp(),
   validate({ body: z.record(z.string().max(120), z.unknown()) }),
@@ -1803,6 +1961,7 @@ router.patch(
 router.get(
   "/settings/payment/access",
   requirePermission("settings.view", "finance.view"),
+  requireMenu("billing:payment-settings:payment-settings:view"),
   asyncHandler(async (req, res) => res.json(detailResponse(await packageAccessSummary())))
 );
 
@@ -1810,6 +1969,7 @@ router.patch(
   "/settings/payment/access",
   writeLimiter,
   requirePermission("settings.manage", "finance.plans"),
+  requireMenu("billing:payment-settings:payment-settings:edit"),
   validate({ body: z.object({ paymentsRequired: z.boolean() }) }),
   asyncHandler(async (req, res) => {
     await setPaymentsRequired(req.body.paymentsRequired, req.auth.user.id);
@@ -1827,12 +1987,15 @@ for (const group of ["listings", "security", "seo"]) {
   router.get(
     `/settings/${group}`,
     requirePermission("settings.view"),
+    requireMenu("settings:general:general:view"),
     asyncHandler(async (req, res) => res.json(detailResponse(await settings.getSettings(group))))
   );
   router.patch(
     `/settings/${group}`,
     writeLimiter,
     requirePermission("settings.manage"),
+    // The secure settings (listings, security, SEO) are General → Secure settings.
+    requireMenu("settings:general:general:secure"),
     validate({ body: z.record(z.string().max(120), z.unknown()) }),
     asyncHandler(async (req, res) => {
       const result = await settings.updateSettings({ groupKey: group, patch: req.body, userId: req.auth.user.id });
@@ -1873,6 +2036,8 @@ router.get(
         adminPermissions: await allPermissionCodes(),
         permissionMatrix: options.permissionMatrix,
         categoryScopeOptions: options.categoryScopeOptions,
+        // The role editor's tabs, pages and actions — the layout the server enforces.
+        menuTabs: menuPermissionCatalog(),
       })
     );
   })
@@ -1968,6 +2133,8 @@ router.delete(
   "/access-users/:id",
   writeLimiter,
   requirePermission("accessManagement.manageUsers"),
+  // Edit also unlocks this code (staff edits need it), so Delete is checked by its own key.
+  requireMenu("access-management:users:users:delete"),
   // SEC-IAM-011: high-risk, so the session must have re-proved itself recently.
   requireStepUp(),
   asyncHandler(async (req, res) => {
@@ -1983,6 +2150,7 @@ router.patch(
   // Changing a staff account (and its role) is admin management, not a user-support action, so
   // it needs the access-management grant rather than `users.edit`, which Support holds (0072).
   requirePermission("accessManagement.manageUsers"),
+  requireMenu("access-management:users:users:edit"),
   // SEC-IAM-011: high-risk, so the session must have re-proved itself recently.
   requireStepUp(),
   validate({ body: mutations.internalUserSchema.partial().extend({ firstName: z.string().trim().min(1).max(120), lastName: z.string().trim().min(1).max(120), email: z.string().trim().toLowerCase().email().max(255) }) }),
@@ -2035,6 +2203,8 @@ router.get(
         databasePermissions: [...req.auth.platform.permissions].sort(),
         permissions: toAdminPermissions([...req.auth.platform.permissions], { isSuperAdmin: req.auth.platform.isSuperAdmin }),
         isSuperAdmin: req.auth.platform.isSuperAdmin,
+        // Every menu key the user holds: the sidebar and each page read these.
+        menuPermissions: [...req.auth.platform.menuKeys].sort(),
       })
     )
   )

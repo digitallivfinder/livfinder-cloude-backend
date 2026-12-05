@@ -4,7 +4,7 @@ import { z } from "zod";
 import { asyncHandler } from "../../middleware/errors.js";
 import { validate } from "../../middleware/validation.js";
 import { uploadLimiter } from "../../middleware/rateLimit.js";
-import { requireAuth, requireAccountCapability } from "../../middleware/auth.js";
+import { requireAuth, requireAccountCapability, requirePortal } from "../../middleware/auth.js";
 import * as devAttachments from "../projects/developmentAttachments.service.js";
 import { AppError } from "../../utils/errors.js";
 import { detailResponse } from "../../utils/http.js";
@@ -233,7 +233,7 @@ router.post(
   validate({ params: listingIdParam }),
   upload.array("files", 20),
   asyncHandler(async (req, res) => {
-    const listing = await assertListingAccess(req, req.params.listingId, "edit");
+    const listing = await assertListingAccess(req, req.params.listingId, "media");
     const files = req.files || [];
     const attachAssetIds = req.body.assetIds
       ? String(req.body.assetIds).split(",").map((value) => value.trim()).filter(Boolean)
@@ -303,7 +303,7 @@ router.post(
   validate({ params: listingIdParam }),
   upload.array("files", 10),
   asyncHandler(async (req, res) => {
-    const listing = await assertListingAccess(req, req.params.listingId, "edit");
+    const listing = await assertListingAccess(req, req.params.listingId, "media");
     const files = req.files || [];
     if (!files.length) throw AppError.badRequest("Attach at least one file.");
 
@@ -380,7 +380,7 @@ router.post(
     }),
   }),
   asyncHandler(async (req, res) => {
-    const listing = await assertListingAccess(req, req.params.listingId, "edit");
+    const listing = await assertListingAccess(req, req.params.listingId, "media");
     if (!categoryAllowsMedia(listing.root_category_id, req.body.mediaType)) {
       throw AppError.validation("Some information is invalid.", {
         mediaType: req.body.mediaType === "virtual_tour"
@@ -413,7 +413,7 @@ router.patch(
     body: z.object({ order: z.array(z.union([z.string(), z.number()])).min(1).max(200) }),
   }),
   asyncHandler(async (req, res) => {
-    const listing = await assertListingAccess(req, req.params.listingId, "edit");
+    const listing = await assertListingAccess(req, req.params.listingId, "media");
     await holdIfLive(req, listing, "Photos reordered");
     const data = await listingMedia.reorderListingMedia({
       listingId: listing.id,
@@ -438,7 +438,7 @@ router.patch(
     }),
   }),
   asyncHandler(async (req, res) => {
-    const listing = await assertListingAccess(req, req.params.listingId, "edit");
+    const listing = await assertListingAccess(req, req.params.listingId, "media");
     await holdIfLive(req, listing, "Media updated");
     const data = await listingMedia.updateListingMediaItem({
       listingId: listing.id,
@@ -460,7 +460,7 @@ router.delete(
   requireAuth,
   validate({ params: listingIdParam.extend({ mediaId: z.string().min(1).max(32) }) }),
   asyncHandler(async (req, res) => {
-    const listing = await assertListingAccess(req, req.params.listingId, "edit");
+    const listing = await assertListingAccess(req, req.params.listingId, "media");
     await holdIfLive(req, listing, "Media removed");
     const data = await listingMedia.removeListingMedia({
       listingId: listing.id,
@@ -507,6 +507,8 @@ router.post(
   uploadLimiter,
   requireAuth,
   requireAccountCapability("can_manage_listings"),
+  // Developments → Photos, brochures and files (portal roles, 0091).
+  requirePortal("real-estate-developments:listings:media:edit"),
   validate({ params: developmentParams }),
   upload.array("files", 10),
   asyncHandler(async (req, res) => {
@@ -561,6 +563,8 @@ router.post(
   "/developments/:projectId/links",
   requireAuth,
   requireAccountCapability("can_manage_listings"),
+  // Developments → Photos, brochures and files (portal roles, 0091).
+  requirePortal("real-estate-developments:listings:media:edit"),
   validate({
     params: developmentParams,
     body: z.object({
@@ -587,6 +591,8 @@ router.delete(
   "/developments/:projectId/attachments/:attachmentId",
   requireAuth,
   requireAccountCapability("can_manage_listings"),
+  // Developments → Photos, brochures and files (portal roles, 0091).
+  requirePortal("real-estate-developments:listings:media:edit"),
   validate({ params: developmentParams.extend({ attachmentId: z.string().trim().min(1).max(120) }) }),
   asyncHandler(async (req, res) => {
     const project = await devAttachments.ownedDevelopment(req.auth.activeAccountId, req.params.projectId);

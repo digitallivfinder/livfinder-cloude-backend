@@ -126,13 +126,29 @@ export const canReplySupport = (identity) =>
   identity?.type === "user" && hasPlatformPermission(identity.platform, "supportChat.reply");
 
 /** Accounts whose enquiry inbox this user works: owners, admins and lead managers. */
-export function teamAccountIds(identity) {
+export function teamAccountIds(identity, { write = false } = {}) {
   if (identity?.type !== "user") return [];
   return identity.memberships
     .filter(
       (membership) =>
         (membership.membership_status ?? "active") === "active" &&
-        (membership.role === "owner" || membership.role === "admin" || Number(membership.can_manage_leads) === 1)
+        (membership.role === "owner" || (membership.portalKeys
+          // Portal roles (0091): Messages → View to read the company's enquiries, Reply to answer.
+          ? membership.portalKeys.has(write ? "main:messages:messages:reply" : "main:messages:messages:view")
+          : membership.role === "admin" || Number(membership.can_manage_leads) === 1))
     )
     .map((membership) => membership.account_id);
+}
+
+/**
+ * Whether a member of the seller's company may write in its enquiry conversation (Messages →
+ * Reply). Someone with no membership in that company — the buyer — always may.
+ */
+export function canReplyAsSeller(identity, conversation) {
+  if (identity?.type !== "user") return true;
+  const membership = identity.memberships.find((entry) =>
+    (conversation.account_id && String(entry.account_id) === String(conversation.account_id))
+    || (conversation.organization_id && entry.organization_id && String(entry.organization_id) === String(conversation.organization_id)));
+  if (!membership || membership.role === "owner" || !membership.portalKeys) return true;
+  return membership.portalKeys.has("main:messages:messages:reply");
 }

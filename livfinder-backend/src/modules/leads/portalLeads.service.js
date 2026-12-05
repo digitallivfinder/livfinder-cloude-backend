@@ -36,7 +36,10 @@ import {
 async function loadLead(scope, publicId, connection) {
   const base = scopeClause("l", scope);
   const own = scope.agentId != null ? agentLeadClause("l", scope.agentId) : null;
-  const clause = own ? { sql: `${base.sql} AND ${own.sql}`, params: [...base.params, ...own.params] } : base;
+  let clause = own ? { sql: `${base.sql} AND ${own.sql}`, params: [...base.params, ...own.params] } : base;
+  // The member's role (portalAccess.categoryRecordsClause): categories with Leads → View, and
+  // their own leads where All records is not held. Outside it, the lead does not exist for them.
+  if (scope.records) clause = { sql: `${clause.sql} AND ${scope.records.sql}`, params: [...clause.params, ...scope.records.params] };
   const lead = await queryOne(
     `SELECT l.id, l.public_id, l.organization_id, l.account_id, l.contact_id, l.status, l.stage_id, l.stage_type,
             l.stage_entered_at, l.root_category_id, l.primary_listing_id, l.project_id, l.owner_agent_id,
@@ -49,9 +52,12 @@ async function loadLead(scope, publicId, connection) {
     connection
   );
   if (!lead) throw AppError.notFound("That lead was not found.");
+  const rootCategoryId = lead.listing_root_category_id ?? lead.root_category_id ?? (lead.project_id ? DEVELOPMENTS_ROOT_ID : null);
+  // The action's own key in the lead's category (Edit, Delete…).
+  if (scope.allows && !scope.allows(rootCategoryId)) throw AppError.forbidden("Your role does not allow this on these leads.");
   return {
     ...lead,
-    rootCategoryId: lead.listing_root_category_id ?? lead.root_category_id ?? (lead.project_id ? DEVELOPMENTS_ROOT_ID : null),
+    rootCategoryId,
     step: funnelStepOf(lead.status, lead.stage_type),
   };
 }
@@ -534,6 +540,7 @@ const MANUAL_SOURCES = Object.freeze({
 export async function createManualLead({ scope, payload, userId }) {
   const rootId = payload.category === "realEstateDevelopment" ? DEVELOPMENTS_ROOT_ID : rootIdForFrontendCategory(payload.category);
   if (!rootId) throw AppError.validation("Some information is invalid.", { category: "Choose a category." });
+  if (scope.allows && !scope.allows(rootId)) throw AppError.forbidden("Your role does not allow adding leads in this category.");
 
   // A development's picker lists projects, which have no `account_id` of their own.
   const developments = rootId === DEVELOPMENTS_ROOT_ID;
@@ -649,6 +656,9 @@ export async function ensureInquiryLead({ scope, inquiryPublicId }) {
             organization_id: inquiry.organization_id, account_id: inquiry.account_id,
             category_id: null, root_category_id: null, purpose_id: null, location_id: null, country_id: null,
           };
+    // Opening it as a lead is Leads → Create in that category.
+    const subjectRoot = subject.root_category_id ?? (project ? DEVELOPMENTS_ROOT_ID : null);
+    if (scope.allows && !scope.allows(subjectRoot)) throw AppError.forbidden("Your role does not allow adding leads in this category.");
     const leadId = await linkInquiryToLead(
       { subject, inquiry: { name: inquiry.name, email: inquiry.email, phone: inquiry.phone, message: inquiry.message, inquiryType: inquiry.inquiry_type } },
       connection

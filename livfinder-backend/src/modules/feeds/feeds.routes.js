@@ -2,7 +2,7 @@ import { Router } from "express";
 import multer from "multer";
 import { z } from "zod";
 import { asyncHandler } from "../../middleware/errors.js";
-import { requireAdmin, requireAuth, requirePermission } from "../../middleware/auth.js";
+import { requireAdmin, requireAuth, requireMenu, requirePermission } from "../../middleware/auth.js";
 import { uploadLimiter, writeLimiter } from "../../middleware/rateLimit.js";
 import { query } from "../../db/query.js";
 import { auditFromRequest } from "../system/audit.service.js";
@@ -191,7 +191,14 @@ portalFeedFormatsRouter.post(
  *   DELETE /v1/admin/feed-mappings/:id               drop it from the queue
  */
 
-const adminOnly = [requireAuth, requireAdmin, requirePermission("listings.moderate")];
+// Feed Mappings is its own page under Manage (menuPermissions.js): reading the queue is View,
+// mapping or dropping an entry is Edit — apart from moderating listings, which shares the code.
+const adminOnly = [
+  requireAuth,
+  requireAdmin,
+  requirePermission("listings.moderate"),
+  requireMenu((req) => `manage:feed-mappings:mappings:${req.method === "GET" ? "view" : "edit"}`),
+];
 const mappingId = z.object({ id: z.string().regex(/^\d+$/) });
 
 adminFeedMappingsRouter.get(

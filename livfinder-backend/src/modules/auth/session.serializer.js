@@ -160,8 +160,10 @@ export async function serializeSession(userId, { sessionId = null, activeAccount
          * flags, which exist to restrict delegated members. That rule lives in
          * `requireAccountCapability`; it is mirrored here so the two cannot drift.
          */
+        // The flags come from the member's portal role now (0091): `membership` carries the ones
+        // its permissions amount to, which is what requireAccountCapability reads.
         const isOwner = memberRow.role === "owner";
-        const can = (column) => isOwner || memberRow[column] === 1;
+        const can = (column) => isOwner || membership[column] === 1;
 
         organizationMember = {
           id: `mem_${memberRow.id}`,
@@ -271,6 +273,9 @@ export async function serializeSession(userId, { sessionId = null, activeAccount
         // "unrestricted" from "restricted to nothing", which the UI has to show differently.
         categoryScope: [...(platform.scopes?.categories ?? [])].sort(),
         allCategories: platform.scopes?.allCategories ?? true,
+        // Every menu key this user holds (menuPermissions.js): the sidebar and each page read
+        // these, so a Cars-only role sees Cars and nothing else.
+        menuPermissions: [...(platform.menuKeys ?? [])].sort(),
       }
     : null;
 
@@ -311,6 +316,11 @@ export async function serializeSession(userId, { sessionId = null, activeAccount
     personalProfile,
     organization,
     organizationMember,
+    // The client portal permissions of the active account (0091, portalPermissions.js): what the
+    // portal's sidebar, pages and buttons follow. Owners hold every key.
+    portalAccess: membership?.portalKeys
+      ? { role: membership.portalRole, categories: membership.portalCategories, permissions: [...membership.portalKeys] }
+      : null,
     admin,
   };
 }
@@ -323,5 +333,6 @@ export const UNAUTHENTICATED_SESSION = Object.freeze({
   personalProfile: null,
   organization: null,
   organizationMember: null,
+  portalAccess: null,
   admin: null,
 });

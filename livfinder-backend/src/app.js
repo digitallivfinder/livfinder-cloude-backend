@@ -6,6 +6,7 @@ import { emailPublicRouter } from "./modules/email/email.routes.js";
 import adminEmailRouter from "./modules/email/admin.email.routes.js";
 import { portalCalendarRouter } from "./modules/calendar/calendar.routes.js";
 import { myRecordsRouter } from "./modules/portal/myRecords.routes.js";
+import { portalRolesRouter } from "./modules/portal/roles.routes.js";
 import express from "express";
 import cookieParser from "cookie-parser";
 import pinoHttp from "pino-http";
@@ -142,6 +143,7 @@ export function createApp() {
   app.use("/v1/portal", myRecordsRouter);
   app.use("/v1/portal", portalFeedFormatsRouter);
   app.use("/v1/portal", portalLeadsRouter);
+  app.use("/v1/portal", portalRolesRouter);
   app.use("/v1/portal", portalRouter);
   app.use("/v1/admin", adminFeedMappingsRouter);
   app.use("/v1/admin", adminEmailRouter);

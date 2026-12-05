@@ -6,12 +6,15 @@ import { z } from "zod";
 import { asyncHandler } from "../../middleware/errors.js";
 import { validate, q } from "../../middleware/validation.js";
 import { writeLimiter } from "../../middleware/rateLimit.js";
-import { requireAuth, requireAccount, requireAccountCapability } from "../../middleware/auth.js";
+import { holdsPortal, requireAuth, requireAccount, requireAccountCapability, requirePortal } from "../../middleware/auth.js";
 import { AppError } from "../../utils/errors.js";
+import { CATEGORY_DEFINITIONS, resolveCategory } from "../../utils/categories.js";
+
 import { ownAgentClause } from "../../utils/tenantScope.js";
 import { listResponse, detailResponse } from "../../utils/http.js";
 import { auditFromRequest } from "../system/audit.service.js";
-import { requireAccountId, requireOrganizationId, assertListingAccess, restrictedAgentId } from "./authorization.js";
+import { requireAccountId, requireOrganizationId, assertListingAccess, assertListingAction, restrictedAgentId, statusAction } from "./authorization.js";
+import { categoryRecordsClause, ownAgentFor } from "./portalAccess.js";
 import { refreshCountersForReview } from "../reviews/reviews.service.js";
 import * as portalRepo from "./portal.repository.js";
 import * as engagement from "./engagement.repository.js";
@@ -45,6 +48,13 @@ import { loadOptionSets } from "../options/optionSets.js";
 import { rootIdFor } from "../admin/admin.shared.js";
 import "../options/filterOptionSets.js";
 import { accountPackage, dismissPackagePrompt, packageAudiences } from "../accounts/entitlement.js";
+
+/** Whether an agent reference (id or public id) is the caller's own agent profile. */
+const isOwnAgent = (req, value) => Boolean(req.auth.agent) && [String(req.auth.agent.id), String(req.auth.agent.public_id)].includes(String(value));
+const sameAgent = (currentId, value, currentPublicId) => (value === null || value === "" ? !currentId : [String(currentId), String(currentPublicId)].includes(String(value)));
+const agentPublicId = async (id) => (id ? (await queryOne("SELECT public_id FROM agents WHERE id = ?", [id]))?.public_id ?? null : null);
+
+const DEVELOPMENTS_ROOT = CATEGORY_DEFINITIONS.find((definition) => definition.listingType === "real-estate-developments").rootId;
 
 const router = Router();
 
@@ -156,7 +166,7 @@ router.get(
   "/dashboard",
   asyncHandler(async (req, res) => {
     const { accountId, organizationId } = scope(req);
-    return res.json(detailResponse(await portalRepo.accountDashboard({ accountId, organizationId, agentId: restrictedAgentId(req) })));
+    return res.json(detailResponse(await portalRepo.accountDashboard({ accountId, organizationId, agentId: ownAgentFor(req, "main:dashboard") })));
   })
 );
 
@@ -169,9 +179,13 @@ router.get(
   validate({ query: listQuery }),
   asyncHandler(async (req, res) => {
     const params = q(req);
-    const { accountId, agentId } = scope(req);
-    // An agent-role member sees only their own inventory.
-    const restrictToAgent = req.auth.activeMembership?.role === "agent" ? agentId : null;
+    const { accountId } = scope(req);
+    // Only the categories the member's role views, and their own listings where it does not
+    // hold All records (portalPermissions.js).
+    const records = categoryRecordsClause(req.auth.activeMembership, "listings", {
+      rootColumn: "l.root_category_id",
+      own: { sql: "(l.agent_id = ? OR l.created_by_user_id = ?)", params: [req.auth.agent?.id ?? 0, req.auth.user.id] },
+    });
     const { status, category, search, sort, page, pageSize, ...columnFilters } = params;
     const result = await portalRepo.listAccountListings({
       // Header filters first: the account and agent scope below always win.
@@ -183,7 +197,7 @@ router.get(
       sort: sort || "newest",
       page: page || 1,
       pageSize: pageSize || 5,
-      agentId: restrictToAgent,
+      records,
     });
     return res.json({
       ...listResponse(result.data, { page: result.page, pageSize: result.pageSize, total: result.total }),
@@ -222,6 +236,7 @@ router.get(
 
 router.post(
   "/listings",
+  requirePortal((req) => `${resolveCategory(req.body?.category)?.listingType ?? "none"}:listings:listings:create`),
   writeLimiter,
   requireAccountCapability("can_manage_listings"),
   validate({ body: createListingSchema }),
@@ -233,6 +248,14 @@ router.post(
 
     // Companies and individuals alike list only in a category they have been approved for.
     await organizationService.assertCategoryAccess({ organizationId, accountId, category: req.body.category });
+    // Giving the new listing to someone else is the category's Assign agent.
+    const type = resolveCategory(req.body?.category)?.listingType;
+    if (req.body.agentId && !isOwnAgent(req, req.body.agentId) && !holdsPortal(req, `${type}:listings:assign:edit`)) {
+      throw AppError.forbidden("Your role does not allow assigning listings to other agents.");
+    }
+    if (req.body.status === "pending_review" && !holdsPortal(req, `${type}:listings:status:submit`)) {
+      throw AppError.forbidden("Your role does not allow submitting listings for review.");
+    }
 
     const created = await listingsService.createListing({
       payload: req.body,
@@ -263,6 +286,11 @@ router.patch(
   validate({ body: updateListingSchema }),
   asyncHandler(async (req, res) => {
     const listing = await assertListingAccess(req, req.params.id, "edit");
+    // A status in the same save (the form's Submit for review) and a new agent need their own keys.
+    if (req.body.status) assertListingAction(req, listing, statusAction(listing.status, req.body.status));
+    if (req.body.agentId !== undefined && !sameAgent(listing.agent_id, req.body.agentId, await agentPublicId(listing.agent_id))) {
+      assertListingAction(req, listing, "assign");
+    }
     const { accountId, organizationId, userId } = scope(req);
     const isOwner = !req.auth.platform.roles.length;
     const edited = Object.keys(req.body).some((key) => key !== "status");
@@ -294,7 +322,9 @@ router.patch(
   requireAccountCapability("can_manage_listings"),
   validate({ body: listingStatusSchema }),
   asyncHandler(async (req, res) => {
-    const listing = await assertListingAccess(req, req.params.id, "edit");
+    const listing = await assertListingAccess(req, req.params.id, "view");
+    // The change's own key: Submit for review, Take offline, Mark sold / rented, Restore, Archive.
+    assertListingAction(req, listing, statusAction(listing.status, req.body.status));
     // Publishing is a moderator action; the portal may submit for review.
     if (req.body.status === "active" && !req.auth.platform.roles.length) {
       throw AppError.forbidden("Listings become live after review. Submit it for review instead.");
@@ -321,7 +351,7 @@ router.delete(
   writeLimiter,
   requireAccountCapability("can_manage_listings"),
   asyncHandler(async (req, res) => {
-    const listing = await assertListingAccess(req, req.params.id, "edit");
+    const listing = await assertListingAccess(req, req.params.id, "delete");
     // A listing is archived, never destroyed: inquiries, offers and audit rows
     // reference it.
     await listingsService.archiveListing({ listing, userId: req.auth.user.id, reason: req.body?.reason });
@@ -336,12 +366,13 @@ router.delete(
 
 router.get(
   "/inquiries",
+  requirePortal("engagement:inquiries:inquiries:view"),
   validate({ query: listQuery }),
   asyncHandler(async (req, res) => {
     const params = q(req);
     const { accountId, organizationId } = scope(req);
     // An agent-role member sees only the inquiries for their own listings or assigned to them.
-    const result = await engagement.listInquiries({ ...params, accountId, organizationId, agentId: restrictedAgentId(req) });
+    const result = await engagement.listInquiries({ ...params, accountId, organizationId, agentId: ownAgentFor(req, "engagement:inquiries") });
     return res.json({
       ...listResponse(result.data, { page: result.page, pageSize: result.pageSize, total: result.total }),
       counts: result.counts,
@@ -352,6 +383,7 @@ router.get(
 
 router.patch(
   "/inquiries/:id",
+  requirePortal("engagement:inquiries:inquiries:edit"),
   writeLimiter,
   requireAccountCapability("can_manage_leads"),
   validate({
@@ -366,7 +398,7 @@ router.patch(
   asyncHandler(async (req, res) => {
     const { accountId, organizationId, userId } = scope(req);
     const ownAgent = ownAgentClause({ organizationId, userId });
-    const agentId = restrictedAgentId(req);
+    const agentId = ownAgentFor(req, "engagement:inquiries");
     const own = agentId != null ? engagement.agentInquiryClause("inquiries", agentId) : { sql: "1 = 1", params: [] };
     const inquiry = await queryOne(
       `SELECT id, public_id, status FROM inquiries
@@ -447,13 +479,18 @@ router.get(
   asyncHandler(async (req, res) => {
     const params = q(req);
     const { accountId, organizationId } = scope(req);
-    const result = await engagement.listLeads({ ...params, accountId, organizationId, agentId: restrictedAgentId(req) });
+    const result = await engagement.listLeads({
+      ...params, accountId, organizationId,
+      // Per category: the categories with Leads → View, own leads where All records is not held.
+      records: categoryRecordsClause(req.auth.activeMembership, "leads", { rootColumn: `COALESCE(l.root_category_id, IF(l.project_id IS NULL, NULL, ${DEVELOPMENTS_ROOT}))`, own: engagement.agentLeadClause("l", req.auth.agent?.id ?? 0) }),
+    });
     return res.json(listResponse(result.data, { page: result.page, pageSize: result.pageSize, total: result.total }));
   })
 );
 
 router.get(
   "/messages",
+  requirePortal("main:messages:messages:view"),
   validate({ query: listQuery }),
   asyncHandler(async (req, res) => {
     const params = q(req);
@@ -470,6 +507,7 @@ router.get(
 
 router.post(
   "/messages/:conversationId",
+  requirePortal("main:messages:messages:reply"),
   writeLimiter,
   validate({ body: z.object({ body: z.string().trim().min(1, "Write a message.").max(5000) }) }),
   asyncHandler(async (req, res) => {
@@ -519,6 +557,7 @@ router.post(
 
 router.post(
   "/messages/:conversationId/read",
+  requirePortal("main:messages:messages:view"),
   asyncHandler(async (req, res) => {
     const { userId } = scope(req);
     await execute(
@@ -538,11 +577,12 @@ router.post(
 
 router.get(
   "/bookings",
+  requirePortal("engagement:bookings:bookings:view"),
   validate({ query: listQuery }),
   asyncHandler(async (req, res) => {
     const params = q(req);
     const { accountId, organizationId } = scope(req);
-    const result = await engagement.listBookings({ accountId, organizationId, ...params });
+    const result = await engagement.listBookings({ accountId, organizationId, ...params, agentId: ownAgentFor(req, "engagement:bookings") });
     return res.json({
       ...listResponse(result.data, { page: result.page, pageSize: result.pageSize, total: result.total }),
       counts: result.counts,
@@ -554,6 +594,7 @@ router.get(
 
 router.patch(
   "/bookings/:id",
+  requirePortal((req) => `engagement:bookings:bookings:${req.body?.status === "cancelled" ? "delete" : "edit"}`),
   writeLimiter,
   validate({
     body: z.object({
@@ -566,10 +607,13 @@ router.patch(
   }),
   asyncHandler(async (req, res) => {
     const { accountId, organizationId } = scope(req);
+    // Without Viewings → All records, only the member's own viewings (as the list shows).
+    const ownAgent = ownAgentFor(req, "engagement:bookings");
     const booking = await queryOne(
-      `SELECT id, public_id, status, scheduled_start FROM bookings
-        WHERE public_id = ? AND (account_id = ? OR organization_id = ?) AND deleted_at IS NULL`,
-      [req.params.id, accountId, organizationId]
+      `SELECT id, public_id, status, scheduled_start FROM bookings b
+        WHERE public_id = ? AND (account_id = ? OR organization_id = ?) AND deleted_at IS NULL
+          ${ownAgent != null ? "AND (b.agent_id = ? OR EXISTS (SELECT 1 FROM listings agb WHERE agb.id = b.listing_id AND agb.agent_id = ?))" : ""}`,
+      [req.params.id, accountId, organizationId, ...(ownAgent != null ? [ownAgent, ownAgent] : [])]
     );
     if (!booking) throw AppError.notFound("That booking was not found.");
 
@@ -620,11 +664,12 @@ router.patch(
 
 router.get(
   "/offers",
+  requirePortal("engagement:offers:offers:view"),
   validate({ query: listQuery }),
   asyncHandler(async (req, res) => {
     const params = q(req);
     const { accountId, organizationId } = scope(req);
-    const result = await engagement.listOffers({ ...params, accountId, organizationId, agentId: restrictedAgentId(req) });
+    const result = await engagement.listOffers({ ...params, accountId, organizationId, agentId: ownAgentFor(req, "engagement:offers") });
     return res.json({
       ...listResponse(result.data, { page: result.page, pageSize: result.pageSize, total: result.total }),
       counts: result.counts,
@@ -637,6 +682,7 @@ router.get(
 
 router.patch(
   "/offers/:id",
+  requirePortal("engagement:offers:offers:respond"),
   writeLimiter,
   validate({
     body: z.object({
@@ -647,7 +693,7 @@ router.patch(
   }),
   asyncHandler(async (req, res) => {
     const { accountId, organizationId } = scope(req);
-    const agentId = restrictedAgentId(req);
+    const agentId = ownAgentFor(req, "engagement:offers");
     const own = agentId != null ? engagement.agentOfferClause("offers", agentId) : { sql: "1 = 1", params: [] };
     const offer = await queryOne(
       `SELECT id, public_id, status, listing_id, currency_code, amount FROM offers
@@ -711,6 +757,7 @@ async function scopedReview(req, publicId) {
 
 router.get(
   "/reviews",
+  requirePortal("engagement:reviews:reviews:view"),
   validate({ query: listQuery }),
   asyncHandler(async (req, res) => {
     const params = q(req);
@@ -727,6 +774,7 @@ router.get(
 
 router.post(
   "/reviews/:id/decision",
+  requirePortal((req) => `engagement:reviews:reviews:${req.body?.decision === "reject" ? "reject" : "approve"}`),
   writeLimiter,
   validate({ body: z.object({ decision: z.enum(["approve", "reject"]), note: z.string().trim().max(500).optional() }) }),
   asyncHandler(async (req, res) => {
@@ -749,6 +797,7 @@ router.post(
 
 router.post(
   "/reviews/:id/response",
+  requirePortal("engagement:reviews:reviews:reply"),
   writeLimiter,
   validate({ body: z.object({ body: z.string().trim().min(1, "Write a response.").max(4000) }) }),
   asyncHandler(async (req, res) => {
@@ -820,6 +869,7 @@ router.get(
 
 router.patch(
   "/organization",
+  requirePortal("organization:profile:profile:edit"),
   writeLimiter,
   requireAccountCapability("can_manage_organization"),
   validate({ body: organizationService.organizationUpdateSchema }),
@@ -855,6 +905,7 @@ router.get(
 
 router.post(
   "/organization/agents",
+  requirePortal("organization:team:team:create"),
   writeLimiter,
   requireAccountCapability("can_manage_members"),
   validate({ body: organizationService.agentCreateSchema }),
@@ -868,6 +919,7 @@ router.post(
 
 router.patch(
   "/organization/agents/:id",
+  requirePortal((req) => `organization:team:team:${req.body?.status !== undefined ? "suspend" : "edit"}`),
   writeLimiter,
   requireAccountCapability("can_manage_members"),
   validate({ body: organizationService.agentUpdateSchema }),
@@ -881,12 +933,14 @@ router.patch(
 
 router.get(
   "/organization/invitations",
+  requirePortal("organization:team:team:view"),
   requireAccountCapability("can_manage_members"),
   asyncHandler(async (req, res) => res.json(listResponse(await teamInvitations.listInvitations(requireOrganizationId(req)))))
 );
 
 router.post(
   "/organization/invitations",
+  requirePortal("organization:team:invitations:create"),
   writeLimiter,
   requireAccountCapability("can_manage_members"),
   validate({ body: teamInvitations.invitationCreateSchema }),
@@ -900,6 +954,7 @@ router.post(
 
 router.post(
   "/organization/invitations/:id/resend",
+  requirePortal("organization:team:invitations:create"),
   writeLimiter,
   requireAccountCapability("can_manage_members"),
   asyncHandler(async (req, res) => {
@@ -910,6 +965,7 @@ router.post(
 
 router.delete(
   "/organization/invitations/:id",
+  requirePortal("organization:team:invitations:delete"),
   writeLimiter,
   requireAccountCapability("can_manage_members"),
   asyncHandler(async (req, res) => {
@@ -934,6 +990,7 @@ router.get(
 
 router.post(
   "/category-requests",
+  requirePortal("organization:categories:categories:request"),
   writeLimiter,
   validate({ body: z.object({ categoryId: z.string().trim().min(1).max(40), note: z.string().trim().max(1000).optional() }) }),
   asyncHandler(async (req, res) => {
@@ -956,6 +1013,7 @@ router.post(
 
 router.get(
   "/category-requests",
+  requirePortal("organization:categories:categories:view"),
   asyncHandler(async (req, res) => {
     const organizationId = req.auth.activeMembership?.organization_id ?? null;
     const rows = await organizationService.categoryAccess(organizationId);
@@ -997,6 +1055,7 @@ router.get(
 
 router.patch(
   "/access-requests/:id",
+  requirePortal("organization:team:team:edit"),
   writeLimiter,
   requireAccountCapability("can_manage_members"),
   validate({ body: z.object({ status: z.enum(["approved", "rejected", "cancelled"]), note: z.string().trim().max(500).optional() }) }),
@@ -1021,6 +1080,7 @@ router.patch(
 
 router.get(
   "/integrations",
+  requirePortal("organization:integrations:integrations:view"),
   requireAccountCapability("can_view_integrations"),
   asyncHandler(async (req, res) => {
     const rows = await query(
@@ -1052,6 +1112,7 @@ router.get(
 
 router.post(
   "/integrations/credentials",
+  requirePortal("organization:integrations:api-keys:create"),
   writeLimiter,
   requireAccountCapability("can_view_integrations"),
   validate({
@@ -1084,6 +1145,7 @@ router.post(
 
 router.patch(
   "/integrations/credentials/:id",
+  requirePortal("organization:integrations:api-keys:edit"),
   writeLimiter,
   requireAccountCapability("can_view_integrations"),
   validate({
@@ -1118,6 +1180,7 @@ const importListQuery = z
 
 router.get(
   "/integrations/imports",
+  requirePortal("organization:integrations:integrations:view"),
   requireAccountCapability("can_view_integrations"),
   validate({ query: importListQuery }),
   asyncHandler(async (req, res) => {
@@ -1146,12 +1209,14 @@ async function ownImport(req) {
 
 router.get(
   "/integrations/imports/:importId",
+  requirePortal("organization:integrations:integrations:view"),
   requireAccountCapability("can_view_integrations"),
   asyncHandler(async (req, res) => res.json(detailResponse(importsRepo.serializeImport(await ownImport(req)))))
 );
 
 router.get(
   "/integrations/imports/:importId/items",
+  requirePortal("organization:integrations:integrations:view"),
   requireAccountCapability("can_view_integrations"),
   validate({
     query: z.object({
@@ -1182,6 +1247,7 @@ router.get(
 
 router.delete(
   "/integrations/credentials/:id",
+  requirePortal("organization:integrations:api-keys:delete"),
   writeLimiter,
   requireAccountCapability("can_view_integrations"),
   asyncHandler(async (req, res) => {
@@ -1197,6 +1263,7 @@ router.delete(
 
 router.get(
   "/payments",
+  requirePortal("finance:payments:payments:view"),
   validate({ query: listQuery }),
   asyncHandler(async (req, res) => {
     const params = q(req);
@@ -1211,6 +1278,7 @@ router.get(
 
 router.get(
   "/billing",
+  requirePortal("finance:billing:billing:view"),
   requireAccountCapability("can_manage_billing"),
   asyncHandler(async (req, res) => {
     const params = q(req) || {};
@@ -1236,6 +1304,7 @@ router.post(
 
 router.patch(
   "/billing/plan",
+  requirePortal("finance:billing:billing:plan"),
   writeLimiter,
   requireAccountCapability("can_manage_billing"),
   validate({ body: z.object({ packageId: z.string().trim().min(1) }) }),
@@ -1259,12 +1328,14 @@ router.patch(
 /** The plan's add-ons: what it offers, at what price, and what this account has switched on. */
 router.get(
   "/billing/addons",
+  requirePortal("finance:billing:billing:view"),
   requireAccountCapability("can_manage_billing"),
   asyncHandler(async (req, res) => res.json({ data: await addons.listAccountAddons(requireAccountId(req)) }))
 );
 
 router.post(
   "/billing/addons/:code",
+  requirePortal("finance:billing:billing:addons"),
   writeLimiter,
   requireAccountCapability("can_manage_billing"),
   validate({ params: z.object({ code: z.enum(addons.ADDON_CODES) }) }),
@@ -1278,6 +1349,7 @@ router.post(
 
 router.delete(
   "/billing/addons/:code",
+  requirePortal("finance:billing:billing:addons"),
   writeLimiter,
   requireAccountCapability("can_manage_billing"),
   validate({ params: z.object({ code: z.enum(addons.ADDON_CODES) }) }),
@@ -1291,6 +1363,7 @@ router.delete(
 
 router.post(
   "/billing/invoices/:id/checkout",
+  requirePortal("finance:billing:billing:pay"),
   writeLimiter,
   requireAccountCapability("can_manage_billing"),
   asyncHandler(async (req, res) => {
@@ -1313,6 +1386,7 @@ router.post(
 
 router.get(
   "/payouts",
+  requirePortal("finance:payouts:payouts:view"),
   requireAccountCapability("can_manage_billing"),
   asyncHandler(async (req, res) => {
     const params = q(req) || {};
@@ -1663,6 +1737,7 @@ async function defaultDeveloperBrand(organizationId) {
 
 router.get(
   "/developments",
+  requirePortal("real-estate-developments:listings:listings:view"),
   validate({ query: listQuery }),
   asyncHandler(async (req, res) => {
     const organizationId = requireOrganizationId(req);
@@ -1732,6 +1807,7 @@ router.get(
 
 router.get(
   "/developments/:id",
+  requirePortal("real-estate-developments:listings:listings:view"),
   asyncHandler(async (req, res) => {
     const row = await ownDevelopment(req, req.params.id);
     // A developer's changes to a published development waiting for approval (0061).
@@ -1741,6 +1817,7 @@ router.get(
 
 router.post(
   "/developments",
+  requirePortal("real-estate-developments:listings:listings:create"),
   writeLimiter,
   requireAccountCapability("can_manage_listings"),
   validate({ body: portalDevelopmentSchema }),
@@ -1749,6 +1826,9 @@ router.post(
     // Only a developer approved for the category may submit one (0051 backfilled the grants).
     await organizationService.assertCategoryAccess({ organizationId, category: "real-estate-developments" });
     const { submit, ...payload } = req.body;
+    if (submit && !holdsPortal(req, "real-estate-developments:listings:status:submit")) {
+      throw AppError.forbidden("Your role does not allow submitting developments for review.");
+    }
     await assertOwnDevelopmentMedia(req, payload);
     const developerId = await defaultDeveloperBrand(organizationId);
 
@@ -1779,6 +1859,7 @@ router.post(
 
 router.patch(
   "/developments/:id",
+  requirePortal("real-estate-developments:listings:listings:edit"),
   writeLimiter,
   requireAccountCapability("can_manage_listings"),
   validate({ body: portalDevelopmentSchema.partial() }),
@@ -1788,6 +1869,9 @@ router.patch(
       throw AppError.conflict("An archived development cannot be edited.");
     }
     const { submit, ...payload } = req.body;
+    if (submit && !holdsPortal(req, "real-estate-developments:listings:status:submit")) {
+      throw AppError.forbidden("Your role does not allow submitting developments for review.");
+    }
     await assertOwnDevelopmentMedia(req, payload, current.id);
     const edited = Object.keys(payload).length > 0;
     // Approval covers the version a moderator reviewed: a published development the developer

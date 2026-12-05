@@ -1,6 +1,8 @@
 import { queryOne } from "../../db/query.js";
 import { AppError } from "../../utils/errors.js";
 import { hasPlatformPermission } from "../auth/rbac.js";
+import { listingTypeFor } from "../../utils/categories.js";
+import { holdsPortalKey } from "./portalAccess.js";
 
 /**
  * Resource-level authorization for listings.
@@ -40,15 +42,49 @@ export async function assertListingAccess(req, identifier, action = "view") {
     throw AppError.notFound("That listing was not found.");
   }
 
-  if (action !== "view") {
-    const canEdit = membership.role === "owner" || membership.can_manage_listings === 1;
-    if (!canEdit) throw AppError.forbidden("You do not have permission to change listings on this account.");
-    // An agent may only change the listings assigned to them.
-    if (membership.role === "agent" && req.auth.agent && listing.agent_id && String(listing.agent_id) !== String(req.auth.agent.id)) {
-      throw AppError.forbidden("That listing is assigned to another agent.");
-    }
+  // The member's role, per category (portalPermissions.js): View to see it, All records for one
+  // that is not theirs, and the action's own key to change it (see listingActionKey).
+  const type = listingTypeFor(listing.root_category_id);
+  if (!type || !holdsPortalKey(membership, `${type}:listings:listings:view`)) throw AppError.notFound("That listing was not found.");
+  const mine = (req.auth.agent && String(listing.agent_id) === String(req.auth.agent.id))
+    || String(listing.created_by_user_id) === String(req.auth.user.id);
+  if (!mine && !holdsPortalKey(membership, `${type}:listings:listings:all`)) {
+    if (action === "view") throw AppError.notFound("That listing was not found.");
+    throw AppError.forbidden("That listing is assigned to another agent.");
   }
+  if (action !== "view") assertListingAction(req, listing, action);
   return listing;
+}
+
+/**
+ * A listing action's key (portalPermissions.js): `edit` and `delete` (archive) on the Listings
+ * row, `media` for photos and files, `assign` for its agent, and the status actions `submit`,
+ * `offline`, `sold`, `restore`.
+ */
+export function listingActionKey(type, action) {
+  if (action === "media") return `${type}:listings:media:edit`;
+  if (action === "assign") return `${type}:listings:assign:edit`;
+  if (["submit", "offline", "sold", "restore"].includes(action)) return `${type}:listings:status:${action}`;
+  return `${type}:listings:listings:${action}`;
+}
+
+/** Throws unless the member's role holds the action on this listing's category. Owners hold all. */
+export function assertListingAction(req, listing, action) {
+  const membership = req.auth?.activeMembership;
+  if (!membership) return;
+  const type = listingTypeFor(listing.root_category_id);
+  if (!holdsPortalKey(membership, listingActionKey(type, action))) {
+    throw AppError.forbidden("Your role does not allow this on these listings.");
+  }
+}
+
+/** The status action a change from `from` to `to` is: Submit, Take offline, Mark sold, Restore or Archive. */
+export function statusAction(from, to) {
+  if (to === "pending_review" || to === "active") return "submit";
+  if (to === "sold" || to === "rented") return "sold";
+  if (to === "archived") return "delete";
+  if (to === "draft" && from === "archived") return "restore";
+  return "offline";
 }
 
 /**
@@ -56,8 +92,12 @@ export async function assertListingAccess(req, identifier, action = "view") {
  * member without an agent profile gets 0, which matches nothing: failing closed, not open.
  */
 export function restrictedAgentId(req) {
-  if (req.auth?.activeMembership?.role !== "agent") return null;
-  return req.auth.agent?.id ?? 0;
+  const membership = req.auth?.activeMembership;
+  if (!membership || membership.role === "owner") return null;
+  // Leads → All records in any of the company's categories widens the lead workspace; the lead
+  // list and each lead are further limited per category (portalAccess.categoryRecordsClause).
+  const wide = (membership.portalCategories ?? []).some((type) => holdsPortalKey(membership, `${type}:leads:leads:all`));
+  return wide ? null : req.auth.agent?.id ?? 0;
 }
 
 /** The organization behind the caller's active account, or a 403. */

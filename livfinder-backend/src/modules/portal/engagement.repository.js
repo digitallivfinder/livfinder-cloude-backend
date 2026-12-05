@@ -239,9 +239,14 @@ export async function inquiryCounts({ accountId, organizationId, agentId = null 
 /* Leads (CRM)                                                                 */
 /* -------------------------------------------------------------------------- */
 
-export async function listLeads({ accountId, organizationId, agentId = null, status = "all", search = "", page = 1, pageSize = 20 }) {
+export async function listLeads({ accountId, organizationId, agentId = null, records = null, status = "all", search = "", page = 1, pageSize = 20 }) {
   const conditions = ["l.deleted_at IS NULL"];
   const params = [];
+  // The member's portal permissions (portalAccess.categoryRecordsClause): categories and own/all.
+  if (records) {
+    conditions.push(records.sql);
+    params.push(...records.params);
+  }
   if (agentId != null) {
     const own = agentLeadClause("l", agentId);
     conditions.push(own.sql);
@@ -455,10 +460,15 @@ const BOOKING_FILTERS = [
   { type: "in", key: "statusIn", column: "b.status" },
 ];
 
-export async function listBookings({ accountId, organizationId, search = "", category = "all", status = "upcoming", from, to, view = "list", page = 1, pageSize = 10, ...columnFilters }) {
+export async function listBookings({ accountId, organizationId, agentId = null, search = "", category = "all", status = "upcoming", from, to, view = "list", page = 1, pageSize = 10, ...columnFilters }) {
   const scope = scopeClause("b", { accountId, organizationId });
   const conditions = [scope.sql, "b.deleted_at IS NULL"];
   const params = [...scope.params];
+  // Viewings → without All records: the member's own viewings, or those on their listings.
+  if (agentId != null) {
+    conditions.push("(b.agent_id = ? OR EXISTS (SELECT 1 FROM listings agb WHERE agb.id = b.listing_id AND agb.agent_id = ?))");
+    params.push(agentId, agentId);
+  }
 
   if (status === "upcoming") conditions.push("b.status IN ('requested','confirmed','rescheduled') AND b.scheduled_start >= NOW(3)");
   else if (status !== "all") {

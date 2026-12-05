@@ -393,6 +393,8 @@ describe("a developer's change to a live development", () => {
     const other = client();
     await other.login(outsider.email, PASSWORD);
     expect((await other.get(`/v1/media/developments/${id}/attachments`)).status).toBe(404);
-    expect((await uploadFile(other, { mediaType: "floor_plan", caption: "hijack" })).status).toBe(404);
+    // Refused either by its role (403, before the development is looked up, so nothing leaks) or
+    // as not found: Developments → Photos and files is checked first since portal roles (0091).
+    expect([403, 404]).toContain((await uploadFile(other, { mediaType: "floor_plan", caption: "hijack" })).status);
   });
 });

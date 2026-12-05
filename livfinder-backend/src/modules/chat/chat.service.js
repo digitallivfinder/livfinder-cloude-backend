@@ -3,7 +3,7 @@ import { withTransaction } from "../../db/transaction.js";
 import { AppError } from "../../utils/errors.js";
 import { ulid } from "../../utils/ids.js";
 import logger from "../../config/logger.js";
-import { canReplySupport, canViewSupport, refFor, teamAccountIds } from "./identity.js";
+import { canReplyAsSeller, canReplySupport, canViewSupport, refFor, teamAccountIds } from "./identity.js";
 import { emitTo } from "../../realtime/realtime.js";
 import * as presence from "../../realtime/presence.js";
 import { attachmentDto, claimPendingAttachments } from "./attachments.js";
@@ -69,9 +69,9 @@ function isMine(row, identity) {
   return row.guest_id !== null && String(row.guest_id) === String(identity.guestId);
 }
 
-function teamScope(identity) {
+function teamScope(identity, { write = false } = {}) {
   if (identity.type !== "user") return { accountIds: [], organizationIds: [] };
-  const accountIds = teamAccountIds(identity);
+  const accountIds = teamAccountIds(identity, { write });
   const organizationIds = identity.memberships
     .filter((membership) => accountIds.some((id) => String(id) === String(membership.account_id)) && membership.organization_id)
     .map((membership) => membership.organization_id);
@@ -85,10 +85,14 @@ function teamScope(identity) {
 function accessFor(identity, conversation, participants, { write = false } = {}) {
   const mine = participants.find((row) => row.conversation_id === conversation.id && isMine(row, identity) && !row.left_at)
     || participants.find((row) => row.conversation_id === conversation.id && isMine(row, identity));
+  // Writing in a company's enquiry as its member needs Messages → Reply (portal roles, 0091).
+  if (write && conversation.kind === "enquiry" && !canReplyAsSeller(identity, conversation)) {
+    throw AppError.forbidden("Your role can read these messages but not reply.");
+  }
   if (mine) return { participant: mine, joinAs: null };
   if (identity.type === "user") {
     if (conversation.kind === "enquiry") {
-      const { accountIds, organizationIds } = teamScope(identity);
+      const { accountIds, organizationIds } = teamScope(identity, { write });
       const onTeam =
         (conversation.account_id && accountIds.some((id) => String(id) === String(conversation.account_id))) ||
         (conversation.organization_id && organizationIds.some((id) => String(id) === String(conversation.organization_id)));

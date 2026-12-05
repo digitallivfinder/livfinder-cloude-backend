@@ -1,86 +1,126 @@
 import { query, queryOne } from "../../db/query.js";
+import { attachPortalAccess } from "../portal/portalAccess.js";
+import { ALL_CATEGORIES, allMenuPermissionKeys, menuKeysFromCodes, unlockedByMenuKeys } from "../admin/menuPermissions.js";
 
 /**
- * Platform (admin) permissions, resolved from user_roles → role_permissions.
+ * Platform (admin) permissions, resolved from user_roles → each role's grants.
  * super_admin is treated as holding every permission so a new permission code
  * does not silently lock the platform owner out.
+ *
+ * Two kinds of role (2026-12-05, menuPermissions.js):
+ *   - saved with menu permissions (`roles.menu_permissions_at`): its keys are the truth; the route
+ *     codes and their categories follow from what the keys unlock;
+ *   - saved before: its `role_permissions` codes and `role_scopes` categories, as always, with
+ *     the menu keys worked out from them — so an old role behaves exactly as it did.
+ *
+ * The result carries, besides the codes:
+ *   menuKeys          every menu key the user holds (per-page and per-category checks);
+ *   categoriesByCode  code → Set of categories, or ALL_CATEGORIES;
+ *   scopes            the union of categories, kept for callers that do not name a permission.
  */
 export async function loadPlatformAccess(userId) {
-  const rows = await query(
-    `SELECT r.code AS role_code, p.code AS permission_code
+  const roleRows = await query(
+    `SELECT r.id, r.code, r.menu_permissions_at
        FROM user_roles ur
        JOIN roles r ON r.id = ur.role_id AND r.scope = 'platform'
-       LEFT JOIN role_permissions rp ON rp.role_id = r.id
-       LEFT JOIN permissions p ON p.id = rp.permission_id
       WHERE ur.user_id = ?
         AND (ur.expires_at IS NULL OR ur.expires_at > NOW(3))`,
     [userId]
   );
-  const roles = [...new Set(rows.map((row) => row.role_code))];
-  const permissions = new Set(rows.map((row) => row.permission_code).filter(Boolean));
+  const roles = [...new Set(roleRows.map((row) => row.code))];
   const isSuperAdmin = roles.includes("super_admin");
+  const roleIds = roleRows.map((row) => Number(row.id));
 
-  /**
-   * Category scope — the second half of the permission model.
-   *
-   * A permission answers "may they do this at all". A scope answers "over which slice". They
-   * are kept apart on purpose: encoding the slice into the permission key (`listings.cars.edit`)
-   * is what LIV-IAM-001 §6.2 forbids, and it does not scale — a seventh category would mint a
-   * fresh permission for every action.
-   *
-   * The rule is deliberately permissive by default: a role with no `category` scope rows is
-   * unrestricted. Restriction is something an administrator opts into, so existing roles and
-   * any role created without touching the category selector keep working.
-   *
-   * A user holding several roles gets the union. Holding one unrestricted role therefore makes
-   * the user unrestricted, which is the correct reading of "these two roles both apply".
-   */
-  const scopeRows = isSuperAdmin
-    ? []
-    : await query(
-        `SELECT DISTINCT rs.scope_type, rs.scope_value
-           FROM user_roles ur
-           JOIN roles r ON r.id = ur.role_id AND r.scope = 'platform'
-           JOIN role_scopes rs ON rs.role_id = r.id
-          WHERE ur.user_id = ?
-            AND (ur.expires_at IS NULL OR ur.expires_at > NOW(3))
-            AND EXISTS (
-              SELECT 1 FROM role_scopes any_scope
-               WHERE any_scope.role_id = r.id AND any_scope.scope_type = rs.scope_type
-            )`,
-        [userId]
-      );
+  const [codeRows, scopeRows, keyRows] = roleIds.length
+    ? await Promise.all([
+        query(
+          `SELECT rp.role_id, p.code FROM role_permissions rp JOIN permissions p ON p.id = rp.permission_id
+            WHERE rp.role_id IN (${roleIds.map(() => "?").join(", ")})`,
+          roleIds
+        ),
+        query(
+          `SELECT role_id, scope_value FROM role_scopes
+            WHERE scope_type = 'category' AND role_id IN (${roleIds.map(() => "?").join(", ")})`,
+          roleIds
+        ),
+        query(
+          `SELECT role_id, permission_key FROM role_menu_permissions
+            WHERE role_id IN (${roleIds.map(() => "?").join(", ")})`,
+          roleIds
+        ),
+      ])
+    : [[], [], []];
 
-  // A role with no category rows at all makes the whole user unrestricted, so check for one
-  // before assembling the union.
-  const unrestricted = isSuperAdmin || (await hasUnrestrictedCategoryRole(userId));
+  const byRole = (rows, field) => rows.reduce((map, row) => {
+    const list = map.get(Number(row.role_id)) || [];
+    list.push(row[field]);
+    map.set(Number(row.role_id), list);
+    return map;
+  }, new Map());
+  const codesByRole = byRole(codeRows, "code");
+  const scopesByRole = byRole(scopeRows, "scope_value");
+  const keysByRole = byRole(keyRows, "permission_key");
+
+  const permissions = new Set();
+  const categoriesByCode = new Map();
+  const menuKeys = new Set();
+  const grant = (code, categories) => {
+    permissions.add(code);
+    const current = categoriesByCode.get(code);
+    if (current === ALL_CATEGORIES) return;
+    if (categories === ALL_CATEGORIES) categoriesByCode.set(code, ALL_CATEGORIES);
+    else categoriesByCode.set(code, new Set([...(current || []), ...categories]));
+  };
+
+  for (const roleRow of roleRows) {
+    const roleId = Number(roleRow.id);
+    if (roleRow.menu_permissions_at) {
+      const keys = keysByRole.get(roleId) || [];
+      keys.forEach((key) => menuKeys.add(key));
+      const unlocked = unlockedByMenuKeys(keys);
+      for (const code of unlocked.codes) grant(code, unlocked.categoriesByCode.get(code));
+    } else {
+      // A role with no category rows is unrestricted — restriction is opted into.
+      const scope = scopesByRole.get(roleId);
+      const categories = scope?.length ? new Set(scope) : null;
+      const codes = codesByRole.get(roleId) || [];
+      for (const code of codes) grant(code, categories ?? ALL_CATEGORIES);
+      menuKeysFromCodes(codes, categories).forEach((key) => menuKeys.add(key));
+    }
+  }
+
+  const everyCategory = isSuperAdmin || [...categoriesByCode.values()].some((value) => value === ALL_CATEGORIES);
   const categories = new Set(
-    scopeRows.filter((row) => row.scope_type === "category").map((row) => row.scope_value)
+    [...categoriesByCode.values()].filter((value) => value !== ALL_CATEGORIES).flatMap((value) => [...value])
   );
 
   return {
     roles,
     permissions,
     isSuperAdmin,
-    scopes: { categories, allCategories: unrestricted || categories.size === 0 },
+    menuKeys: isSuperAdmin ? new Set(allMenuPermissionKeys()) : menuKeys,
+    categoriesByCode,
+    scopes: { categories, allCategories: everyCategory || categories.size === 0 },
   };
 }
 
-/** True when the user holds at least one platform role that declares no category restriction. */
-async function hasUnrestrictedCategoryRole(userId) {
-  const row = await query(
-    `SELECT 1 AS ok
-       FROM user_roles ur
-       JOIN roles r ON r.id = ur.role_id AND r.scope = 'platform'
-      WHERE ur.user_id = ?
-        AND (ur.expires_at IS NULL OR ur.expires_at > NOW(3))
-        AND NOT EXISTS (
-          SELECT 1 FROM role_scopes rs WHERE rs.role_id = r.id AND rs.scope_type = 'category'
-        )
-      LIMIT 1`,
-    [userId]
-  );
-  return row.length > 0;
+/** Whether the user holds a menu key (super admin holds every one). */
+export function hasMenuPermission(access, key) {
+  if (!access) return false;
+  if (access.isSuperAdmin) return true;
+  return access.menuKeys?.has(key) ?? false;
+}
+
+/**
+ * Whether `code` holds in `category`: the category is in the code's set, or the code holds in
+ * every category. A code the user does not hold holds nowhere.
+ */
+export function hasPermissionInCategory(access, code, category) {
+  if (!access) return false;
+  if (access.isSuperAdmin) return true;
+  const categories = access.categoriesByCode?.get(code);
+  if (!categories) return false;
+  return categories === ALL_CATEGORIES || categories.has(String(category));
 }
 
 export async function allPermissionCodes() {
@@ -123,9 +163,10 @@ export async function loadAccountMemberships(userId) {
   );
   // An applicant's company exists before it is approved. Until the account becomes a company
   // type it is not theirs to act as, and nothing they do may be filed under it.
-  return memberships.map((membership) =>
+  // Each membership's portal permissions (0091): its role's keys, and the can_* flags they amount to.
+  return attachPortalAccess(memberships.map((membership) =>
     ["personal", "lister"].includes(membership.account_type_code) ? { ...membership, organization_id: null } : membership
-  );
+  ), userId);
 }
 
 export async function loadAgentProfile(userId) {

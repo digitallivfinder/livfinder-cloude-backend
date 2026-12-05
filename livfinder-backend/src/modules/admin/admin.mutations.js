@@ -1,3 +1,4 @@
+import { isMenuPermissionKey, unlockedByMenuKeys } from "./menuPermissions.js";
 import { amenityLookupSlug } from "../search/realEstateCatalogue.js";
 import { refreshCountersForReview } from "../reviews/reviews.service.js";
 import { z } from "zod";
@@ -1454,6 +1455,11 @@ export const roleSchema = z.object({
    * grant rather than inside the permission code.
    */
   categoryScope: z.array(z.string().max(60)).max(50).optional(),
+  /**
+   * Permissions by sidebar menu (menuPermissions.js, 2026-12-05): the keys ticked in the role
+   * editor. When sent, they replace the codes and categories above, which the server derives.
+   */
+  menuPermissions: z.array(z.string().max(160)).max(2000).optional(),
 });
 
 export async function upsertRole({ identifier, payload, userId }) {
@@ -1478,6 +1484,24 @@ export async function upsertRole({ identifier, payload, userId }) {
         connection
       );
       roleId = result.insertId;
+    }
+
+    if (payload.menuPermissions) {
+      const keys = [...new Set(payload.menuPermissions)];
+      const unknownKeys = keys.filter((key) => !isMenuPermissionKey(key));
+      if (unknownKeys.length) {
+        throw AppError.validation("Some permissions are not recognised.", {
+          menuPermissions: `Unknown permission ${unknownKeys.slice(0, 5).join(", ")}${unknownKeys.length > 5 ? "…" : ""}.`,
+        });
+      }
+      await execute("DELETE FROM role_menu_permissions WHERE role_id = ?", [roleId], connection);
+      for (const key of keys) {
+        await execute("INSERT INTO role_menu_permissions (role_id, permission_key, created_at) VALUES (?, ?, NOW(3))", [roleId, key], connection);
+      }
+      await execute("UPDATE roles SET menu_permissions_at = NOW(3) WHERE id = ?", [roleId], connection);
+      // The route codes the keys unlock, so every requirePermission check keeps working. The
+      // categories now live on the keys themselves, so the role's category rows go.
+      payload = { ...payload, databasePermissions: [...unlockedByMenuKeys(keys).codes], categoryScope: [] };
     }
 
     if (payload.databasePermissions) {

@@ -2,14 +2,17 @@ import { Router } from "express";
 import multer from "multer";
 import { z } from "zod";
 import { asyncHandler } from "../../middleware/errors.js";
-import { requireAccountCapability, requireAuth } from "../../middleware/auth.js";
+import { requireAccountCapability, requireAuth, requirePortal } from "../../middleware/auth.js";
 import { generalLimiter, uploadLimiter, writeLimiter } from "../../middleware/rateLimit.js";
 import { validate } from "../../middleware/validation.js";
 import { AppError } from "../../utils/errors.js";
+import { CATEGORY_DEFINITIONS } from "../../utils/categories.js";
 import { detailResponse } from "../../utils/http.js";
 import { assertAddonActive } from "../accounts/addons.service.js";
 import { auditFromRequest } from "../system/audit.service.js";
 import { requireAccountId, restrictedAgentId } from "../portal/authorization.js";
+import { categoryRecordsClause, holdsPortalKey, ownAgentFor, typeOfRoot } from "../portal/portalAccess.js";
+import { agentLeadClause } from "../portal/agentScope.js";
 import { MAX_LEAD_DOCUMENT_BYTES } from "../media/media.service.js";
 import { FUNNEL_STEPS, LOST_REASON_CODES } from "./leadFunnel.js";
 import * as leadsWorkspace from "./portalLeads.service.js";
@@ -92,6 +95,8 @@ portalLeadsRouter.get(
   "/leads/export.csv",
   requireAuth,
   requireAccountCapability("can_manage_leads"),
+  // The export holds every lead of the company: API & Integrations → Lead feeds and export → Export.
+  requirePortal("organization:integrations:lead-feeds:export"),
   validate({
     query: z.object({
       from: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
@@ -130,12 +135,31 @@ portalLeadsRouter.get(
 
 const manageLeads = [requireAuth, requireAccountCapability("can_manage_leads")];
 
-const leadScope = (req) => ({
-  accountId: requireAccountId(req),
-  organizationId: req.auth.activeMembership?.organization_id ?? null,
-  // An agent-role member may open only their own leads (see agentLeadClause).
-  agentId: restrictedAgentId(req),
-});
+const DEVELOPMENTS_ROOT = CATEGORY_DEFINITIONS.find((definition) => definition.listingType === "real-estate-developments").rootId;
+// A lead's category: its listing's, its own, or Developments for a project lead.
+const LEAD_ROOT = `COALESCE(li.root_category_id, l.root_category_id, IF(l.project_id IS NULL, NULL, ${DEVELOPMENTS_ROOT}))`;
+
+/**
+ * The leads a member may reach, and what they may do to one (portalPermissions.js): the
+ * categories with Leads → View, their own leads where All records is not held, and each action's
+ * key in the lead's category — `row:action` on the Leads page, e.g. `leads:edit`,
+ * `notes:create`, `viewings:create`, `assign:edit`.
+ */
+const leadScope = (req, ...actions) => {
+  const membership = req.auth.activeMembership;
+  return {
+    accountId: requireAccountId(req),
+    organizationId: membership?.organization_id ?? null,
+    agentId: null,
+    records: categoryRecordsClause(membership, "leads", { rootColumn: LEAD_ROOT, own: agentLeadClause("l", req.auth.agent?.id ?? 0) }),
+    allows: (rootId) => (actions.length ? actions : ["leads:view"]).every((action) => holdsPortalKey(membership, `${typeOfRoot(rootId)}:leads:${action}`)),
+  };
+};
+
+/** Editing a lead is Leads → Edit; changing its agent also needs Assign agent. */
+const leadUpdateActions = (req) => ["leads:edit", ...(req.body?.ownerAgentId !== undefined ? ["assign:edit"] : [])];
+/** A new lead given to someone else needs Assign agent too. */
+const leadCreateActions = (req) => ["leads:create", ...(req.body?.ownerAgentId ? ["assign:edit"] : [])];
 
 // One file at a time, held in memory until it has been checked and stored privately.
 const leadDocumentUpload = multer({
@@ -188,7 +212,7 @@ portalLeadsRouter.post(
   ...manageLeads,
   validate({ body: newLeadSchema }),
   asyncHandler(async (req, res) => {
-    const { leadId, ...lead } = await leadsWorkspace.createManualLead({ scope: leadScope(req), payload: req.body, userId: req.auth.user.id });
+    const { leadId, ...lead } = await leadsWorkspace.createManualLead({ scope: leadScope(req, ...leadCreateActions(req)), payload: req.body, userId: req.auth.user.id });
     await auditFromRequest(req, { action: "lead.created", subjectType: "lead", subjectId: leadId, changes: { source: req.body.source } });
     return res.status(201).json(detailResponse(lead));
   })
@@ -196,9 +220,10 @@ portalLeadsRouter.post(
 
 portalLeadsRouter.post(
   "/inquiries/:id/lead",
+  requirePortal("engagement:inquiries:convert:create"),
   writeLimiter,
   ...manageLeads,
-  asyncHandler(async (req, res) => res.json(detailResponse(await leadsWorkspace.ensureInquiryLead({ scope: leadScope(req), inquiryPublicId: req.params.id }))))
+  asyncHandler(async (req, res) => res.json(detailResponse(await leadsWorkspace.ensureInquiryLead({ scope: { ...leadScope(req, "leads:create"), agentId: ownAgentFor(req, "engagement:inquiries") }, inquiryPublicId: req.params.id }))))
 );
 
 portalLeadsRouter.get(
@@ -213,7 +238,7 @@ portalLeadsRouter.patch(
   ...manageLeads,
   validate({ body: leadUpdateSchema }),
   asyncHandler(async (req, res) => {
-    const { leadId, ...result } = await leadsWorkspace.updateLead({ scope: leadScope(req), publicId: req.params.id, payload: req.body, userId: req.auth.user.id });
+    const { leadId, ...result } = await leadsWorkspace.updateLead({ scope: leadScope(req, ...leadUpdateActions(req)), publicId: req.params.id, payload: req.body, userId: req.auth.user.id });
     await auditFromRequest(req, { action: "lead.updated", subjectType: "lead", subjectId: leadId, changes: req.body });
     return res.json(detailResponse(result));
   })
@@ -225,7 +250,7 @@ portalLeadsRouter.post(
   ...manageLeads,
   validate({ body: z.object({ body: z.string().trim().min(1, "Write a note.").max(5000) }) }),
   asyncHandler(async (req, res) => {
-    await leadsWorkspace.addNote({ scope: leadScope(req), publicId: req.params.id, body: req.body.body, userId: req.auth.user.id });
+    await leadsWorkspace.addNote({ scope: leadScope(req, "notes:create"), publicId: req.params.id, body: req.body.body, userId: req.auth.user.id });
     return res.status(201).json(detailResponse({ created: true }));
   })
 );
@@ -235,7 +260,7 @@ portalLeadsRouter.delete(
   writeLimiter,
   ...manageLeads,
   asyncHandler(async (req, res) => {
-    await leadsWorkspace.deleteNote({ scope: leadScope(req), publicId: req.params.id, noteId: req.params.noteId });
+    await leadsWorkspace.deleteNote({ scope: leadScope(req, "notes:delete"), publicId: req.params.id, noteId: req.params.noteId });
     return res.json(detailResponse({ deleted: true }));
   })
 );
@@ -249,7 +274,7 @@ portalLeadsRouter.post(
     if (!req.file) throw AppError.badRequest("Attach a file.");
     // Browsers send multipart filenames as latin1; the name is shown back to the client as UTF-8.
     const file = { ...req.file, originalname: Buffer.from(req.file.originalname, "latin1").toString("utf8") };
-    const { leadId, ...document } = await leadsWorkspace.addDocument({ scope: leadScope(req), publicId: req.params.id, file, userId: req.auth.user.id });
+    const { leadId, ...document } = await leadsWorkspace.addDocument({ scope: leadScope(req, "notes:create"), publicId: req.params.id, file, userId: req.auth.user.id });
     await auditFromRequest(req, { action: "lead.document_added", subjectType: "lead", subjectId: leadId, changes: { title: document.title } });
     return res.status(201).json(detailResponse(document));
   })
@@ -276,7 +301,7 @@ portalLeadsRouter.delete(
   writeLimiter,
   ...manageLeads,
   asyncHandler(async (req, res) => {
-    await leadsWorkspace.deleteDocument({ scope: leadScope(req), publicId: req.params.id, documentId: req.params.documentId, userId: req.auth.user.id });
+    await leadsWorkspace.deleteDocument({ scope: leadScope(req, "notes:delete"), publicId: req.params.id, documentId: req.params.documentId, userId: req.auth.user.id });
     return res.json(detailResponse({ deleted: true }));
   })
 );
@@ -287,7 +312,7 @@ portalLeadsRouter.post(
   ...manageLeads,
   validate({ body: viewingSchema }),
   asyncHandler(async (req, res) => {
-    const { leadId, ...viewing } = await leadsWorkspace.addViewing({ scope: leadScope(req), publicId: req.params.id, payload: req.body, userId: req.auth.user.id });
+    const { leadId, ...viewing } = await leadsWorkspace.addViewing({ scope: leadScope(req, "viewings:create"), publicId: req.params.id, payload: req.body, userId: req.auth.user.id });
     await auditFromRequest(req, { action: "lead.viewing_added", subjectType: "lead", subjectId: leadId, changes: req.body });
     return res.status(201).json(detailResponse(viewing));
   })
@@ -301,6 +326,7 @@ const webhookBody = z.object({
 
 portalLeadsRouter.get(
   "/webhooks",
+  requirePortal("organization:integrations:integrations:view"),
   ...integrations,
   asyncHandler(async (req, res) => {
     const accountId = requireAccountId(req);
@@ -311,6 +337,7 @@ portalLeadsRouter.get(
 
 portalLeadsRouter.post(
   "/webhooks",
+  requirePortal("organization:integrations:webhooks:create"),
   writeLimiter,
   ...integrations,
   validate({ body: webhookBody }),
@@ -325,6 +352,7 @@ portalLeadsRouter.post(
 
 portalLeadsRouter.patch(
   "/webhooks/:id",
+  requirePortal("organization:integrations:webhooks:edit"),
   writeLimiter,
   ...integrations,
   validate({ body: webhookBody.partial().extend({ status: z.enum(["active", "paused"]).optional() }) }),
@@ -337,6 +365,7 @@ portalLeadsRouter.patch(
 
 portalLeadsRouter.delete(
   "/webhooks/:id",
+  requirePortal("organization:integrations:webhooks:delete"),
   writeLimiter,
   ...integrations,
   asyncHandler(async (req, res) => {
@@ -348,6 +377,7 @@ portalLeadsRouter.delete(
 
 portalLeadsRouter.post(
   "/webhooks/:id/rotate-secret",
+  requirePortal("organization:integrations:webhooks:edit"),
   writeLimiter,
   ...integrations,
   asyncHandler(async (req, res) => {
@@ -359,6 +389,7 @@ portalLeadsRouter.post(
 
 portalLeadsRouter.post(
   "/webhooks/:id/test",
+  requirePortal("organization:integrations:webhooks:edit"),
   writeLimiter,
   ...integrations,
   asyncHandler(async (req, res) => res.json(detailResponse(await sendTestEvent({ accountId: requireAccountId(req), publicId: req.params.id }))))
@@ -366,12 +397,14 @@ portalLeadsRouter.post(
 
 portalLeadsRouter.get(
   "/webhooks/:id/deliveries",
+  requirePortal("organization:integrations:integrations:view"),
   ...integrations,
   asyncHandler(async (req, res) => res.json({ data: await listDeliveries({ accountId: requireAccountId(req), publicId: req.params.id }) }))
 );
 
 portalLeadsRouter.post(
   "/lead-feed-tokens",
+  requirePortal("organization:integrations:lead-feeds:create"),
   writeLimiter,
   ...integrations,
   validate({ body: z.object({ name: z.string().trim().min(1).max(120) }) }),
@@ -386,6 +419,7 @@ portalLeadsRouter.post(
 
 portalLeadsRouter.delete(
   "/lead-feed-tokens/:id",
+  requirePortal("organization:integrations:lead-feeds:delete"),
   writeLimiter,
   ...integrations,
   asyncHandler(async (req, res) => {
