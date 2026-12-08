@@ -104,3 +104,10 @@ export const paginationQuery = z.object({
   q: optionalString(120),
   sort: optionalString(30),
 });
+
+/** The homepage hero's visitor location: raw edge-header values, matched to the catalogue by the API. */
+export const homeQuery = z.object({
+  country: optionalString(2),
+  region: optionalString(12),
+  city: optionalString(120),
+});

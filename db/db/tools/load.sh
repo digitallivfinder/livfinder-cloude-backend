@@ -150,6 +150,9 @@ is_post_seed_migration() {
     # after 0059, which is post-seed too.
     0088_company_reviews.sql)
       return 0 ;;
+    # 0092 seeds the country groups from the seeded country profiles.
+    0092_country_groups.sql)
+      return 0 ;;
     # 0084 adds its payments switch beside the seeded payment settings.
     0084_package_access.sql)
       return 0 ;;

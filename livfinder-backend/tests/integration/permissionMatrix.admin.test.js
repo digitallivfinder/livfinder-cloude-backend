@@ -187,6 +187,15 @@ function probesFor(key) {
     "control-center:individuals:individuals:verify": [SEND("patch", `/v1/admin/individuals/${f.individual}/verification`, { decision: "" })],
     "control-center:individuals:individuals:suspend": "No API suspends an individual (individuals.suspend guards nothing).",
   };
+  if (page === "locations" && row === "country-groups") {
+    // Invalid bodies and an unknown id: "with" gets past the guard (422 / 404), "without" gets 403.
+    return {
+      view: [GET("/v1/admin/country-groups")],
+      create: [SEND("post", "/v1/admin/country-groups", {})],
+      edit: [SEND("patch", "/v1/admin/country-groups/999999999", {})],
+      delete: [SEND("delete", `/v1/admin/country-groups/${f.countryGroup}`)],
+    }[action];
+  }
   if (page === "locations") {
     const level = { countries: "country", states: "state", cities: "city", communities: "community", "sub-communities": "sub_community" }[row];
     const target = f.locations[row];
@@ -351,6 +360,8 @@ describe.skipIf(!ENABLED)("admin permissions, one key at a time", () => {
       await execute("INSERT INTO user_roles (user_id, role_id, granted_at) VALUES (?, ?, NOW(3))", [user.insertId, spare.insertId]);
       if (name === "spare-a") f.staffUser = publicId; else f.staffUserToDelete = publicId;
     }
+    // A country group with no members, for the delete probe ("without" runs first and is refused).
+    f.countryGroup = (await execute("INSERT INTO country_groups (name) VALUES (?)", [`Matrix group ${Date.now()}`])).insertId;
     f.locations = {};
     for (const [row, level] of [["countries", "country"], ["states", "state"], ["cities", "city"], ["communities", "community"], ["sub-communities", "sub_community"]]) {
       const target = await queryOne(
@@ -371,6 +382,7 @@ describe.skipIf(!ENABLED)("admin permissions, one key at a time", () => {
   });
 
   afterAll(async () => {
+    await execute("DELETE FROM country_groups WHERE name LIKE 'Matrix group %'");
     if (process.env.PERMISSION_REPORT) writeFileSync(process.env.PERMISSION_REPORT, JSON.stringify({ surface: "admin", results }, null, 2));
     for (const name of ["with", "without"]) {
       if (!users[name]) continue;

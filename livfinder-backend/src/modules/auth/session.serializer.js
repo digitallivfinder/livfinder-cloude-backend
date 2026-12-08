@@ -74,7 +74,7 @@ export async function serializeSession(userId, { sessionId = null, activeAccount
   const user = await queryOne(
     `SELECT u.id, u.public_id, u.email, u.phone_e164, u.first_name, u.last_name, u.display_name, u.avatar_url,
             u.status, u.email_verified_at, u.default_account_id, u.created_at, u.updated_at,
-            u.preferred_area_unit, cur.code AS preferred_currency_code
+            u.preferred_area_unit, u.preferred_distance_unit, cur.code AS preferred_currency_code
        FROM users u
        LEFT JOIN currencies cur ON cur.id = u.preferred_currency_id
       WHERE u.id = ? AND u.deleted_at IS NULL`,
@@ -291,11 +291,12 @@ export async function serializeSession(userId, { sessionId = null, activeAccount
       email: user.email,
       phone: user.phone_e164 || null,
       avatarUrl: user.avatar_url,
-      // What this person chose to see prices and areas in. Null when they never chose — the
+      // What this person chose to see prices, areas and car mileage in. Null when they never chose — the
       // website then goes by where they are (see the site's display preferences).
       preferences: {
         currency: user.preferred_currency_code || null,
         areaUnit: user.preferred_area_unit || null,
+        distanceUnit: user.preferred_distance_unit || null,
       },
       platformRole: isPlatformStaff ? "admin" : "client",
       emailVerified: Boolean(user.email_verified_at),

@@ -26,6 +26,7 @@ import { loadOptionSets } from "../options/optionSets.js";
 import { csvList as optionNames } from "../../utils/columnFilters.js";
 import "../options/filterOptionSets.js";
 import * as mutations from "./admin.mutations.js";
+import * as countryGroups from "./countryGroups.js";
 import { documentFile } from "../leads/portalLeads.service.js";
 import { API_SCOPES } from "../../middleware/apiClient.js";
 import { assertAddonActive } from "../accounts/addons.service.js";
@@ -1292,6 +1293,55 @@ for (const { tier, path } of TIERS) {
     asyncHandler(async (req, res) => res.json(await catalog.listAdminLocations({ tier, ...params(req) })))
   );
 }
+
+/* Manage → Locations → Country groups (0092): nearby countries for the homepage hero. */
+const groupIdParam = z.object({ id: z.coerce.number().int().positive() });
+
+router.get(
+  "/country-groups",
+  requirePermission("locations.view"),
+  requireMenu("manage:locations:country-groups:view"),
+  asyncHandler(async (req, res) => res.json(detailResponse(await countryGroups.listCountryGroups())))
+);
+
+router.post(
+  "/country-groups",
+  writeLimiter,
+  requirePermission("locations.create"),
+  requireMenu("manage:locations:country-groups:create"),
+  validate({ body: countryGroups.countryGroupSchema }),
+  asyncHandler(async (req, res) => {
+    const result = await countryGroups.saveCountryGroup(null, req.body);
+    await auditFromRequest(req, { action: "country_group.created", subjectType: "country_group", subjectLabel: req.body.name, changes: req.body });
+    return res.status(201).json(detailResponse(result));
+  })
+);
+
+router.patch(
+  "/country-groups/:id",
+  writeLimiter,
+  requirePermission("locations.edit"),
+  requireMenu("manage:locations:country-groups:edit"),
+  validate({ params: groupIdParam, body: countryGroups.countryGroupSchema }),
+  asyncHandler(async (req, res) => {
+    const result = await countryGroups.saveCountryGroup(Number(req.params.id), req.body);
+    await auditFromRequest(req, { action: "country_group.updated", subjectType: "country_group", subjectLabel: req.body.name, changes: req.body });
+    return res.json(detailResponse(result));
+  })
+);
+
+router.delete(
+  "/country-groups/:id",
+  writeLimiter,
+  requirePermission("locations.delete"),
+  requireMenu("manage:locations:country-groups:delete"),
+  validate({ params: groupIdParam }),
+  asyncHandler(async (req, res) => {
+    const result = await countryGroups.deleteCountryGroup(Number(req.params.id));
+    await auditFromRequest(req, { action: "country_group.deleted", subjectType: "country_group", subjectLabel: String(req.params.id) });
+    return res.json(detailResponse(result));
+  })
+);
 
 router.get(
   "/locations/hierarchy-options",

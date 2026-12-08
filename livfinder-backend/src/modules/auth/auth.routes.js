@@ -112,6 +112,31 @@ router.get(
 );
 
 /**
+ * The website's display choices — currency, area unit, distance unit — for anyone signed in,
+ * including LivFinder staff, who have no client account and so cannot use the portal's account
+ * settings. Only these three fields; everything else stays in the portal.
+ */
+const displayPreferencesSchema = z
+  .object({
+    currency: z.string().trim().length(3).toUpperCase().optional(),
+    areaUnit: z.enum(["sqft", "sqm"]).optional(),
+    distanceUnit: z.enum(["km", "mi"]).optional(),
+  })
+  .strict();
+
+router.patch(
+  "/preferences",
+  requireAuth,
+  writeLimiter,
+  validate({ body: displayPreferencesSchema }),
+  asyncHandler(async (req, res) => {
+    const { updateAccountSettings } = await import("../portal/settings.service.js");
+    const settings = await updateAccountSettings(req.auth.user.id, req.body);
+    return res.json(detailResponse({ currency: settings.currency, areaUnit: settings.areaUnit, distanceUnit: settings.distanceUnit }));
+  })
+);
+
+/**
  * Revokes a single device. The list this backs is the only place a user can discover that
  * someone else holds a live session as them, and "sign out everywhere" is a blunt instrument
  * when only one device is the problem.

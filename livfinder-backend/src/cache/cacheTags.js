@@ -43,7 +43,7 @@ const RULES = [
   // seller_package_holds (0084) decides which sellers' listings and developments search shows.
   [TAGS.projects, /^(projects|project_.+|buildings|building_floors|seller_package_holds)$/],
   [TAGS.editorial, /^(posts|post_.+|authors|editorial_.+|pages|page_translations|faqs|kb_.+)$/],
-  [TAGS.locations, /^(locations|location_.+)$/],
+  [TAGS.locations, /^(locations|location_.+|country_groups|country_group_members)$/],
   [
     TAGS.taxonomy,
     /^(categories|category_.+|attributes|attribute_.+|features|feature_groups|feature_translations|brands|brand_models|purposes|currencies|fx_rates|fx_rates_latest|measurement_units|languages|settings|navigation_menus|menu_items|redirects|robots_rules|seo_.+|sitemap_.+|slug_history|structured_data_.+|facet_indexation_rules)$/,

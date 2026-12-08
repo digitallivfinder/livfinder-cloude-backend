@@ -40,12 +40,13 @@ export const accountSettingsSchema = z.object({
   currency: z.string().trim().length(3).toUpperCase().optional(),
   timezone: z.string().trim().max(64).optional(),
   areaUnit: z.enum(["sqft", "sqm"]).optional(),
+  distanceUnit: z.enum(["km", "mi"]).optional(),
   marketingOptIn: z.boolean().optional(),
 });
 
 export async function getAccountSettings(userId) {
   const user = await queryOne(
-    `SELECT u.email, u.email_verified_at, u.phone_e164, u.timezone, u.preferred_area_unit,
+    `SELECT u.email, u.email_verified_at, u.phone_e164, u.timezone, u.preferred_area_unit, u.preferred_distance_unit,
             u.marketing_opt_in, u.mfa_enabled, u.created_at,
             lang.code AS language_code, cur.code AS currency_code
        FROM users u
@@ -75,6 +76,7 @@ export async function getAccountSettings(userId) {
     currency: user.currency_code || "AED",
     timezone: user.timezone,
     areaUnit: user.preferred_area_unit || "sqft",
+    distanceUnit: user.preferred_distance_unit || null,
     marketingOptIn: bool(user.marketing_opt_in),
     mfaEnabled: bool(user.mfa_enabled),
     memberSince: isoDate(user.created_at),
@@ -84,6 +86,10 @@ export async function getAccountSettings(userId) {
       areaUnits: [
         { value: "sqft", label: "Square feet" },
         { value: "sqm", label: "Square metres" },
+      ],
+      distanceUnits: [
+        { value: "km", label: "Kilometres" },
+        { value: "mi", label: "Miles" },
       ],
     },
     activeSessions: sessions.map((row) => ({
@@ -119,6 +125,10 @@ export async function updateAccountSettings(userId, payload) {
   if (payload.areaUnit !== undefined) {
     assignments.push("preferred_area_unit = ?");
     params.push(payload.areaUnit);
+  }
+  if (payload.distanceUnit !== undefined) {
+    assignments.push("preferred_distance_unit = ?");
+    params.push(payload.distanceUnit);
   }
   if (payload.marketingOptIn !== undefined) {
     assignments.push("marketing_opt_in = ?");

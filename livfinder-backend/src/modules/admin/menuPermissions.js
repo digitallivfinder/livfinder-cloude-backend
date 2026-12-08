@@ -97,6 +97,8 @@ const MENUS = [
         row("cities", "City", crud("locations")),
         row("communities", "Community", crud("locations")),
         row("sub-communities", "Sub Community", crud("locations")),
+        // Nearby countries for the homepage hero (0092).
+        row("country-groups", "Country groups", crud("locations")),
       ]),
       page("reviews", "Reviews", [
         row("reviews", "Reviews", {

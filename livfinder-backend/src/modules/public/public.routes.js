@@ -13,7 +13,8 @@ import * as sitemapRepo from "./sitemap.repository.js";
 import { noindexOverridePaths, seoOverrideForPath } from "../seo/seoPages.service.js";
 import * as llmsRepo from "./llms.repository.js";
 import * as hubSummaryRepo from "./hubSummary.repository.js";
-import { listingSearchQuery, slugParam, locationsQuery, paginationQuery } from "./public.schemas.js";
+import { listingSearchQuery, slugParam, locationsQuery, paginationQuery, homeQuery } from "./public.schemas.js";
+import { resolveVisitorLocation, visitorPlace } from "./visitorLocation.js";
 import { resolveCategory } from "../../utils/categories.js";
 import { query } from "../../db/query.js";
 import { readSiteStatus } from "./siteStatus.js";
@@ -173,9 +174,15 @@ router.get(
 
 router.get(
   "/home",
+  validate({ query: homeQuery }),
   asyncHandler(async (req, res) => {
-    const [featured, companies, countries, blogs, categoryCounts] = await Promise.all([
+    // The hero follows where the visitor is now (country, region, city from the website's edge
+    // headers); the query string is part of the response cache key, so each place has its copy.
+    const location = await resolveVisitorLocation(q(req));
+    const [featured, heroes, place, companies, countries, blogs, categoryCounts] = await Promise.all([
       searchRepo.searchListings({ featured: true, sort: "featured" }, { limit: 12 }),
+      searchRepo.heroListings(location),
+      visitorPlace(location),
       orgRepo.listPublicOrganizations({ limit: 8, sort: "featured" }),
       locationsRepo.listCountries({ onlyWithListings: true, limit: 12 }),
       editorialRepo.listArticles({ limit: 3 }),
@@ -185,6 +192,9 @@ router.get(
     return res.json(
       detailResponse({
         featuredListings: featured.rows,
+        heroListings: heroes,
+        // The catalogue's names for where the visitor is, for the search box's example.
+        visitorPlace: place,
         featuredCompanies: companies.rows,
         countries: countries.map(locationsRepo.toEntity).map((entity) => ({
           country: entity.slug,
@@ -396,10 +406,10 @@ router.get(
  * ------------------------------------------------------------------------ */
 
 /**
- * What a visitor's prices and areas are shown in, and what they can switch to.
+ * What a visitor's prices, areas and car mileage are shown in, and what they can switch to.
  *
- * `country` is the visitor's ISO code (the site stamps it into a cookie from the edge, or reads
- * it from the browser's language). The answer carries that country's own currency and area unit
+ * `country` is the visitor's ISO code (the edge's IP country on each request; the site falls back
+ * to its stamped cookie or the browser's language). The answer carries that country's own currency and units
  * as the defaults, every active currency, and the latest rates from the base currency, so the
  * page can convert a listing's price without asking again. Public and cacheable: it depends on
  * the country code alone, never on who is asking.
@@ -411,7 +421,7 @@ router.get(
     const [countryRow, currencies, base, rates] = await Promise.all([
       iso2
         ? query(
-            `SELECT p.iso2, p.currency_code, p.default_area_unit, l.name
+            `SELECT p.iso2, p.currency_code, p.default_area_unit, p.measurement_system, l.name
                FROM location_country_profiles p
                JOIN locations l ON l.id = p.location_id
               WHERE p.iso2 = ? LIMIT 1`,
@@ -433,13 +443,23 @@ router.get(
     res.json(
       detailResponse({
         country: countryRow ? { iso2: countryRow.iso2, name: countryRow.name } : null,
-        defaults: { currency: countryCurrency || base, areaUnit: countryUnit || "sqft", fromCountry: Boolean(countryRow) },
+        // Car mileage: miles where the country is marked imperial (UK, US …), km everywhere else.
+        defaults: {
+          currency: countryCurrency || base,
+          areaUnit: countryUnit || "sqft",
+          distanceUnit: countryRow?.measurement_system === "imperial" ? "mi" : "km",
+          fromCountry: Boolean(countryRow),
+        },
         base,
         rates: quotes,
         currencies: currencies.filter((row) => quotes[row.code]).map((row) => ({ code: row.code, name: row.name, symbol: row.symbol })),
         areaUnits: [
           { code: "sqft", label: "Square feet", short: "sq ft" },
           { code: "sqm", label: "Square metres", short: "m²" },
+        ],
+        distanceUnits: [
+          { code: "km", label: "Kilometres", short: "km" },
+          { code: "mi", label: "Miles", short: "mi" },
         ],
       })
     );

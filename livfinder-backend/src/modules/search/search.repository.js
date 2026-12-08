@@ -462,6 +462,68 @@ export async function searchListings(rawFilters = {}, { limit = 20, offset = 0, 
   return { rows: rows.map(serializeListingCard), total, filters: built.filters };
 }
 
+const HERO_LEVELS = ["city", "state", "country", "nearby", "region", "anywhere"];
+
+/**
+ * The homepage hero: up to `perCategory` listings with a cover photo for each category, closest
+ * to the visitor first — their city, state, country, nearby countries, region, then anywhere.
+ * Featured listings only; a category with none anywhere gets its best non-featured listings in
+ * the same order, so its hero is never empty while it has a listing with a photo.
+ * `location` comes from visitorLocation.resolveVisitorLocation.
+ */
+export async function heroListings(location = {}, { perCategory = 3 } = {}) {
+  const featured = await rankedHeroRows(location, { featured: true }, [], perCategory);
+  const covered = [...new Set(featured.map((row) => Number(row.root_category_id)))];
+  const fallback = await rankedHeroRows(location, {}, covered, perCategory);
+  return [...featured, ...fallback].map((row) => ({ ...serializeListingCard(row), heroLevel: HERO_LEVELS[row.hero_level - 1] }));
+}
+
+async function rankedHeroRows(location, filters, excludeRootIds, perCategory) {
+  const built = await buildSearchQuery(filters);
+  if (built.impossible) return [];
+
+  const levels = [];
+  const levelParams = [];
+  for (const [column, value] of [["ls.city_id", location.cityId], ["ls.state_id", location.stateId], ["ls.country_id", location.countryId]]) {
+    levels.push(value ? `${column} = ?` : "FALSE");
+    if (value) levelParams.push(value);
+  }
+  for (const ids of [location.nearbyIds, location.regionIds]) {
+    levels.push(ids?.length ? `ls.country_id IN (${ids.map(() => "?").join(", ")})` : "FALSE");
+    if (ids?.length) levelParams.push(...ids);
+  }
+  const levelSql = `CASE ${levels.map((sql, index) => `WHEN ${sql} THEN ${index + 1}`).join(" ")} ELSE 6 END`;
+
+  const conditions = [built.where ? built.where.replace(/^WHERE /, "") : "TRUE", "ls.cover_image_url IS NOT NULL", "ls.cover_image_url <> ''"];
+  const params = [...levelParams, ...built.params];
+  if (excludeRootIds.length) {
+    conditions.push(`ls.root_category_id NOT IN (${excludeRootIds.map(() => "?").join(", ")})`);
+    params.push(...excludeRootIds);
+  }
+
+  return query(
+    `SELECT ${CARD_COLUMNS}, ls.hero_level
+       FROM (
+         SELECT ranked.*,
+                ROW_NUMBER() OVER (
+                  PARTITION BY ranked.root_category_id
+                  ORDER BY ranked.hero_level, ranked.boost_score DESC, ranked.quality_score DESC,
+                           ranked.published_at DESC, ranked.listing_id DESC
+                ) AS hero_rank
+           FROM (
+             SELECT ls.*, ${levelSql} AS hero_level
+               FROM listing_search ls
+               ${built.joinSql}
+              WHERE ${conditions.join(" AND ")}
+           ) ranked
+       ) ls
+       ${CARD_JOINS}
+      WHERE ls.hero_rank <= ${Math.max(1, Math.min(10, Number(perCategory) || 3))}
+      ORDER BY ls.root_category_id, ls.hero_rank`,
+    params
+  );
+}
+
 export async function countListings(rawFilters = {}) {
   const built = await buildSearchQuery(rawFilters);
   if (built.impossible) return 0;

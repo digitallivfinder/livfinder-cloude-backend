@@ -373,14 +373,18 @@ export async function accountDashboard({ accountId, organizationId, agentId = nu
   const listingAgentL = own ? " AND l.agent_id = ?" : "";
   const agentParam = own ? [agentId] : [];
   const inquiryOwn = own ? agentInquiryClause("i", agentId) : { sql: "1 = 1", params: [] };
+  // Categories an admin has switched Off or to Coming soon are left out, as the listing lists do.
+  const notOff = await portalCategoryCondition("root_category_id");
+  const notOffSql = notOff ? ` AND ${notOff}` : "";
+  const notOffL = notOff ? ` AND l.${notOff}` : "";
   const [counts, totals, recentListings, recentInquiries, series] = await Promise.all([
-    own
+    own || notOff
       ? queryOne(
           `SELECT COUNT(*) AS total, SUM(status = 'active') AS active, SUM(status = 'pending_review') AS pending,
                   SUM(status = 'draft') AS drafts, SUM(status IN ('sold','rented')) AS sold_rented,
                   SUM(status = 'expired') AS expired, SUM(status = 'rejected') AS rejected
-             FROM listings WHERE account_id = ? AND agent_id = ? AND deleted_at IS NULL`,
-          [accountId, agentId]
+             FROM listings WHERE account_id = ? AND deleted_at IS NULL${listingAgent}${notOffSql}`,
+          [accountId, ...agentParam]
         )
       : queryOne(
           `SELECT total, active, pending, drafts, sold_rented, expired, rejected
@@ -391,12 +395,12 @@ export async function accountDashboard({ accountId, organizationId, agentId = nu
       `SELECT COALESCE(SUM(view_count), 0) AS views,
               COALESCE(SUM(inquiry_count), 0) AS inquiries,
               COALESCE(SUM(favourite_count), 0) AS favourites
-         FROM listings WHERE account_id = ? AND deleted_at IS NULL${listingAgent}`,
+         FROM listings WHERE account_id = ? AND deleted_at IS NULL${listingAgent}${notOffSql}`,
       [accountId, ...agentParam]
     ),
     query(
       `SELECT ${PORTAL_LISTING_COLUMNS} FROM listings l ${PORTAL_LISTING_JOINS}
-        WHERE l.account_id = ? AND l.deleted_at IS NULL${listingAgentL}
+        WHERE l.account_id = ? AND l.deleted_at IS NULL${listingAgentL}${notOffL}
         ORDER BY l.updated_at DESC LIMIT 3`,
       [accountId, ...agentParam]
     ),
@@ -406,11 +410,12 @@ export async function accountDashboard({ accountId, organizationId, agentId = nu
          FROM inquiries i
          LEFT JOIN listings l ON l.id = i.listing_id
         WHERE (i.account_id = ? OR i.organization_id = ?) AND ${inquiryOwn.sql} AND i.deleted_at IS NULL AND i.is_spam = 0
+          ${notOff ? `AND (l.id IS NULL OR l.${notOff})` : ""}
         ORDER BY i.created_at DESC LIMIT 4`,
       [accountId, organizationId ?? null, ...inquiryOwn.params]
     ),
     // Read from the daily rollup, never from the raw event stream.
-    performanceSeries(accountId, agentId),
+    performanceSeries(accountId, agentId, notOffL),
   ]);
 
   const performance = buildPerformanceSeries(series);
@@ -464,8 +469,8 @@ const PERFORMANCE_BUCKET_DAYS = 4;
  * the nightly job has not run yet is worse than one that shows the last real
  * period.
  */
-async function performanceSeries(accountId, agentId = null) {
-  const agentSql = agentId != null ? " AND l.agent_id = ?" : "";
+async function performanceSeries(accountId, agentId = null, notOffL = "") {
+  const agentSql = `${agentId != null ? " AND l.agent_id = ?" : ""}${notOffL}`;
   const agentParam = agentId != null ? [agentId] : [];
   const anchor = await queryValue(
     `SELECT MAX(d.stat_date) FROM listing_daily_stats d
